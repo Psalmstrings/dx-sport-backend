@@ -12,7 +12,8 @@ const {
   generateNewsHubMetaHtml,
   generateFixtureMetaHtml,
   generateFixturesCenterMetaHtml,
-  generateTableMetaHtml
+  generateTableMetaHtml,
+  generateNpflMetaHtml
 } = require('../utils/metaGenerator');
 
 /**
@@ -156,6 +157,29 @@ router.get(['/table', '/table/:leagueCode', '/standings'], async (req, res) => {
       .send(html);
   } catch (err) {
     console.error('[MetaRoute] Error generating table meta:', err.message);
+    res.status(500).sendFile(require('path').join(__dirname, '../../public/index.html'));
+  }
+});
+
+/**
+ * GET /npfl
+ * Dynamic meta tags for dedicated NPFL hub.
+ */
+router.get('/npfl', async (req, res) => {
+  try {
+    const league = await League.findOne({ code: 'NPFL' });
+    const standings = league
+      ? await Standings.find({ league: league._id }).populate('team').sort({ position: 1, points: -1 })
+      : [];
+
+    const html = generateNpflMetaHtml(standings, league, req);
+    res
+      .status(200)
+      .set('Content-Type', 'text/html; charset=utf-8')
+      .set('Cache-Control', 'public, max-age=180, stale-while-revalidate=300')
+      .send(html);
+  } catch (err) {
+    console.error('[MetaRoute] Error generating NPFL meta:', err.message);
     res.status(500).sendFile(require('path').join(__dirname, '../../public/index.html'));
   }
 });

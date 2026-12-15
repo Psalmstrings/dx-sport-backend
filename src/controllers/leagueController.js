@@ -1,7 +1,121 @@
 const League = require('../models/League');
 const Team = require('../models/Team');
 const Match = require('../models/Match');
+const tableService = require('../services/tableService');
 const auditService = require('../services/auditService');
+const apiCache = require('../utils/apiCache');
+
+const invalidateLeagueCaches = () => {
+  apiCache.invalidatePrefix('npfl:');
+  apiCache.invalidatePrefix('matches:');
+};
+
+// @desc    Get comprehensive NPFL hub data (overview, standings, live, upcoming, completed matches)
+// @route   GET /api/v1/leagues/npfl
+// @access  Public
+const getNpflHub = async (req, res, next) => {
+  try {
+    const cacheKey = 'npfl:hub';
+    const cached = apiCache.get(cacheKey);
+    if (cached) {
+      res.set('Cache-Control', 'no-store, no-cache, must-revalidate');
+      return res.status(200).json(cached);
+    }
+
+    const npflLeague = await tableService.getNpflLeague();
+    if (!npflLeague) {
+      return res.status(404).json({
+        success: false,
+        message: 'NPFL competition not found'
+      });
+    }
+
+    const [teamsCount, rawStandings, rawMatches] = await Promise.all([
+      Team.countDocuments({ competitions: npflLeague._id, isActive: { $ne: false } }),
+      tableService.getStandings(npflLeague._id),
+      Match.find({ league: npflLeague._id })
+        .populate('homeTeam', 'name shortName code logo stadium city country')
+        .populate('awayTeam', 'name shortName code logo stadium city country')
+        .populate('league', 'name shortName season code type logo standingsEnabled isActive')
+        .sort({ matchDate: 1 })
+    ]);
+
+    let standings = rawStandings;
+    if (standings.length === 0 && teamsCount > 0) {
+      standings = await tableService.recalculateTable(npflLeague._id);
+    }
+
+    const normalizeStatus = Match.normalizeStatus;
+    const live = [];
+    const upcoming = [];
+    const completed = [];
+    const other = [];
+    const matchweekSet = new Set();
+    const dateSet = new Set();
+    const seen = new Set();
+
+    for (const m of rawMatches) {
+      const id = (m._id || '').toString();
+      if (id && seen.has(id)) continue;
+      if (id) seen.add(id);
+
+      if (m.matchweek !== null && m.matchweek !== undefined && m.matchweek !== '') {
+        matchweekSet.add(Number(m.matchweek));
+      }
+      if (m.matchDate) {
+        const d = new Date(m.matchDate);
+        if (!Number.isNaN(d.getTime())) {
+          dateSet.add(d.toISOString().slice(0, 10));
+        }
+      }
+
+      const norm = normalizeStatus(m.status);
+      if (norm === 'LIVE') {
+        live.push(m);
+      } else if (norm === 'UPCOMING') {
+        upcoming.push(m);
+      } else if (norm === 'FINISHED') {
+        completed.push(m);
+      } else {
+        other.push(m);
+      }
+    }
+
+    live.sort((a, b) => (Number(b.currentMinute) || 0) - (Number(a.currentMinute) || 0));
+    upcoming.sort((a, b) => new Date(a.matchDate).getTime() - new Date(b.matchDate).getTime());
+    completed.sort((a, b) => new Date(b.matchDate).getTime() - new Date(a.matchDate).getTime());
+
+    const leagueObj = typeof npflLeague.toObject === 'function' ? npflLeague.toObject() : { ...npflLeague };
+
+    const payload = {
+      success: true,
+      league: {
+        ...leagueObj,
+        teamsCount,
+        matchesCount: live.length + upcoming.length + completed.length + other.length
+      },
+      standings,
+      matches: {
+        live,
+        upcoming,
+        completed,
+        other,
+        all: [...live, ...upcoming, ...completed, ...other]
+      },
+      filters: {
+        matchweeks: Array.from(matchweekSet).sort((a, b) => a - b),
+        dates: Array.from(dateSet).sort()
+      },
+      updatedAt: new Date().toISOString()
+    };
+
+    apiCache.set(cacheKey, payload, 12000);
+    res.set('Cache-Control', 'no-store, no-cache, must-revalidate');
+    res.status(200).json(payload);
+  } catch (error) {
+    next(error);
+  }
+};
 
 // @desc    Get all competitions with counts of teams and matches
 // @route   GET /api/v1/leagues
@@ -150,6 +264,8 @@ const createLeague = async (req, res, next) => {
       isActive: isActive !== undefined ? Boolean(isActive) : true
     });
 
+    invalidateLeagueCaches();
+
     if (auditService && req.user) {
       await auditService.logActivity({
         userId: req.user._id,
@@ -230,6 +346,7 @@ const updateLeague = async (req, res, next) => {
     if (isActive !== undefined) updateData.isActive = Boolean(isActive);
 
     const updated = await League.findByIdAndUpdate(id, updateData, { new: true });
+    invalidateLeagueCaches();
 
     if (auditService && req.user) {
       await auditService.logActivity({
@@ -266,6 +383,7 @@ const toggleLeagueStatus = async (req, res, next) => {
 
     const newStatus = !league.isActive;
     const updated = await League.findByIdAndUpdate(id, { isActive: newStatus }, { new: true });
+    invalidateLeagueCaches();
 
     res.status(200).json({
       success: true,
@@ -278,6 +396,7 @@ const toggleLeagueStatus = async (req, res, next) => {
 };
 
 module.exports = {
+  getNpflHub,
   getLeagues,
   getLeagueById,
   createLeague,

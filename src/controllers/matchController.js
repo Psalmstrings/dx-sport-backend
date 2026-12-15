@@ -3,28 +3,53 @@ const League = require('../models/League');
 const Team = require('../models/Team');
 const tableService = require('../services/tableService');
 const auditService = require('../services/auditService');
+const apiCache = require('../utils/apiCache');
 
-const normalizeStatus = (status) => {
-  if (!status) return 'UPCOMING';
-  const s = String(status).trim().toUpperCase();
-  if (['FINISHED', 'COMPLETED', 'FT', 'FULL TIME', 'FULLTIME'].includes(s)) return 'FINISHED';
-  if (['UPCOMING', 'SCHEDULED', 'NOT_STARTED'].includes(s)) return 'UPCOMING';
-  if (['LIVE', 'IN_PROGRESS', 'IN PROGRESS'].includes(s)) return 'LIVE';
-  if (['POSTPONED'].includes(s)) return 'POSTPONED';
-  if (['CANCELLED', 'CANCELED'].includes(s)) return 'CANCELLED';
-  return s;
+const normalizeStatus = Match.normalizeStatus;
+
+const invalidateMatchCaches = () => {
+  apiCache.invalidatePrefix('matches:');
+  apiCache.invalidatePrefix('npfl:');
 };
+
+const populateMatchQuery = (queryBuilder) =>
+  queryBuilder
+    .populate('homeTeam', 'name shortName code logo stadium city country')
+    .populate('awayTeam', 'name shortName code logo stadium city country')
+    .populate('league', 'name shortName season code type logo standingsEnabled isActive');
 
 // @desc    Get matches (Public filterable listing)
 // @route   GET /api/v1/matches
 // @access  Public
 const getMatches = async (req, res, next) => {
   try {
-    const { status, league, date, page = 1, limit = 20 } = req.query;
+    const {
+      status,
+      statuses,
+      excludeStatuses,
+      league,
+      date,
+      matchweek,
+      page = 1,
+      limit = 100
+    } = req.query;
 
     const query = {};
-    if (status) query.status = status;
+    if (status) {
+      query.status = normalizeStatus(status);
+    } else if (statuses) {
+      const list = String(statuses).split(',').map((s) => normalizeStatus(s)).filter(Boolean);
+      if (list.length > 0) query.status = { $in: list };
+    } else if (excludeStatuses) {
+      const list = String(excludeStatuses).split(',').map((s) => normalizeStatus(s)).filter(Boolean);
+      if (list.length > 0) query.status = { $nin: list };
+    }
+
     if (league) query.league = league;
+    if (matchweek !== undefined && matchweek !== '') {
+      const mw = Number(matchweek);
+      if (!Number.isNaN(mw)) query.matchweek = mw;
+    }
 
     if (date) {
       const startOfDay = new Date(date);
@@ -34,16 +59,15 @@ const getMatches = async (req, res, next) => {
       query.matchDate = { $gte: startOfDay, $lte: endOfDay };
     }
 
-    const skip = (page - 1) * limit;
+    const numericLimit = Math.min(Math.max(Number(limit) || 100, 1), 500);
+    const numericPage = Math.max(Number(page) || 1, 1);
+    const skip = (numericPage - 1) * numericLimit;
 
     const [matches, total] = await Promise.all([
-      Match.find(query)
-        .populate('homeTeam', 'name shortName code logo stadium city country')
-        .populate('awayTeam', 'name shortName code logo stadium city country')
-        .populate('league', 'name shortName season code type logo standingsEnabled isActive')
+      populateMatchQuery(Match.find(query))
         .sort({ matchDate: -1 })
         .skip(skip)
-        .limit(Number(limit)),
+        .limit(numericLimit),
       Match.countDocuments(query)
     ]);
 
@@ -51,10 +75,80 @@ const getMatches = async (req, res, next) => {
       success: true,
       count: matches.length,
       total,
-      page: Number(page),
-      totalPages: Math.ceil(total / limit),
+      page: numericPage,
+      totalPages: Math.ceil(total / numericLimit),
       matches
     });
+  } catch (error) {
+    next(error);
+  }
+};
+
+// @desc    Get Live Score matches (strictly LIVE first, then chronological UPCOMING; excludes finished/abandoned/cancelled/postponed)
+// @route   GET /api/v1/matches/live-score
+// @access  Public
+const getLiveScoreMatches = async (req, res, next) => {
+  try {
+    const cacheKey = 'matches:live-score';
+    const cached = apiCache.get(cacheKey);
+    if (cached) {
+      return res.status(200).json(cached);
+    }
+
+    const candidates = await populateMatchQuery(
+      Match.find({
+        status: { $nin: ['FINISHED', 'COMPLETED', 'POSTPONED', 'CANCELLED', 'ABANDONED'] }
+      })
+    ).sort({ matchDate: 1 });
+
+    const seen = new Set();
+    const liveMatches = [];
+    const upcomingMatches = [];
+
+    for (const m of candidates) {
+      const id = (m._id || '').toString();
+      if (id && seen.has(id)) continue;
+      if (id) seen.add(id);
+
+      const norm = normalizeStatus(m.status);
+      if (norm === 'LIVE') {
+        liveMatches.push(m);
+      } else if (norm === 'UPCOMING') {
+        upcomingMatches.push(m);
+      }
+    }
+
+    // Ongoing matches sorted by highest currentMinute / most recent matchDate
+    liveMatches.sort((a, b) => {
+      const minDiff = (Number(b.currentMinute) || 0) - (Number(a.currentMinute) || 0);
+      if (minDiff !== 0) return minDiff;
+      const dateA = a.matchDate ? new Date(a.matchDate).getTime() : 0;
+      const dateB = b.matchDate ? new Date(b.matchDate).getTime() : 0;
+      return dateB - dateA;
+    });
+
+    // Upcoming matches strictly chronological (nearest kickoff first)
+    upcomingMatches.sort((a, b) => {
+      const dateA = a.matchDate ? new Date(a.matchDate).getTime() : Infinity;
+      const dateB = b.matchDate ? new Date(b.matchDate).getTime() : Infinity;
+      return dateA - dateB;
+    });
+
+    const matches = [...liveMatches, ...upcomingMatches];
+    const payload = {
+      success: true,
+      count: matches.length,
+      liveCount: liveMatches.length,
+      upcomingCount: upcomingMatches.length,
+      liveMatches,
+      upcomingMatches,
+      matches,
+      updatedAt: new Date().toISOString()
+    };
+
+    apiCache.set(cacheKey, payload, 10000);
+    res.set('Cache-Control', 'no-store, no-cache, must-revalidate');
+    res.status(200).json(payload);
   } catch (error) {
     next(error);
   }
@@ -92,7 +186,21 @@ const getMatchById = async (req, res, next) => {
 // @access  Private (Admin, Editor)
 const createMatch = async (req, res, next) => {
   try {
-    const { league, homeTeam, awayTeam, matchDate, venue, preview, status, homeScore, awayScore } = req.body;
+    const {
+      league,
+      homeTeam,
+      awayTeam,
+      matchDate,
+      venue,
+      matchweek,
+      preview,
+      status,
+      homeScore,
+      awayScore,
+      period,
+      statistics,
+      lineups
+    } = req.body;
 
     if (!league || !homeTeam || !awayTeam || !matchDate) {
       return res.status(400).json({
@@ -178,10 +286,14 @@ const createMatch = async (req, res, next) => {
       awayTeam: awayDoc._id,
       matchDate: new Date(matchDate),
       venue: venue || homeDoc.stadium || '',
+      matchweek: matchweek !== undefined && matchweek !== null && matchweek !== '' ? Number(matchweek) : null,
       preview: preview || '',
       status: initialStatus,
       homeScore: homeScore !== undefined ? Number(homeScore) : 0,
       awayScore: awayScore !== undefined ? Number(awayScore) : 0,
+      period: period ? String(period).trim() : '',
+      statistics: statistics || null,
+      lineups: lineups || null,
       updatedBy: req.user._id
     });
 
@@ -189,10 +301,9 @@ const createMatch = async (req, res, next) => {
       await tableService.recalculateTable(compDoc._id);
     }
 
-    const populatedMatch = await Match.findById(match._id)
-      .populate('homeTeam', 'name shortName code logo stadium city country')
-      .populate('awayTeam', 'name shortName code logo stadium city country')
-      .populate('league', 'name shortName season code type logo standingsEnabled isActive');
+    invalidateMatchCaches();
+
+    const populatedMatch = await populateMatchQuery(Match.findById(match._id));
 
     if (auditService && req.user) {
       await auditService.logActivity({
@@ -244,12 +355,16 @@ const updateMatch = async (req, res, next) => {
       awayTeam,
       matchDate,
       venue,
+      matchweek,
       preview,
       report,
       homeScore,
       awayScore,
       status,
-      currentMinute
+      currentMinute,
+      period,
+      statistics,
+      lineups
     } = req.body;
 
     const targetLeagueId = (league || match.league?._id || match.league).toString();
@@ -308,6 +423,9 @@ const updateMatch = async (req, res, next) => {
     match.awayTeam = awayDoc._id;
     if (matchDate) match.matchDate = new Date(matchDate);
     if (venue !== undefined) match.venue = venue;
+    if (matchweek !== undefined) {
+      match.matchweek = matchweek !== null && matchweek !== '' ? Number(matchweek) : null;
+    }
     if (preview !== undefined) match.preview = preview;
     if (report !== undefined) match.report = report;
     if (homeScore !== undefined && homeScore !== null && homeScore !== '') match.homeScore = Number(homeScore);
@@ -319,6 +437,9 @@ const updateMatch = async (req, res, next) => {
         : Number(currentMinute);
       match.currentMinute = isNaN(parsedMin) ? 0 : parsedMin;
     }
+    if (period !== undefined) match.period = String(period || '').trim();
+    if (statistics !== undefined) match.statistics = statistics;
+    if (lineups !== undefined) match.lineups = lineups;
     match.updatedBy = req.user._id;
 
     await match.save();
@@ -344,10 +465,9 @@ const updateMatch = async (req, res, next) => {
       }
     }
 
-    const populatedMatch = await Match.findById(match._id)
-      .populate('homeTeam', 'name shortName code logo stadium city country')
-      .populate('awayTeam', 'name shortName code logo stadium city country')
-      .populate('league', 'name shortName season code type logo standingsEnabled isActive');
+    invalidateMatchCaches();
+
+    const populatedMatch = await populateMatchQuery(Match.findById(match._id));
 
     if (auditService && req.user) {
       await auditService.logActivity({
@@ -392,6 +512,7 @@ const updateScoreline = async (req, res, next) => {
       awayScore,
       status,
       currentMinute,
+      period,
       halfTimeHomeScore,
       halfTimeAwayScore,
       report
@@ -413,6 +534,9 @@ const updateScoreline = async (req, res, next) => {
         ? parseInt(currentMinute.replace(/\D/g, ''), 10)
         : Number(currentMinute);
       match.currentMinute = isNaN(parsedMin) ? 0 : parsedMin;
+    }
+    if (period !== undefined) {
+      match.period = String(period || '').trim();
     }
     if (halfTimeHomeScore !== undefined && halfTimeHomeScore !== null && halfTimeHomeScore !== '') {
       match.halfTimeHomeScore = Number(halfTimeHomeScore);
@@ -444,10 +568,9 @@ const updateScoreline = async (req, res, next) => {
       }
     }
 
-    const populatedMatch = await Match.findById(match._id)
-      .populate('homeTeam', 'name shortName code logo')
-      .populate('awayTeam', 'name shortName code logo')
-      .populate('league', 'name shortName season code type logo standingsEnabled');
+    invalidateMatchCaches();
+
+    const populatedMatch = await populateMatchQuery(Match.findById(match._id));
 
     if (auditService && req.user) {
       await auditService.logActivity({
@@ -497,10 +620,12 @@ const cancelMatch = async (req, res, next) => {
     match.updatedBy = req.user._id;
     await match.save();
 
-    const compDoc = await League.findById(match.league);
+    const compDoc = await League.findById(match.league?._id || match.league);
     if (compDoc && compDoc.standingsEnabled && previousStatus === 'FINISHED') {
       await tableService.recalculateTable(compDoc._id);
     }
+
+    invalidateMatchCaches();
 
     if (auditService && req.user) {
       await auditService.logActivity({
@@ -547,6 +672,7 @@ const addMatchEvent = async (req, res, next) => {
       });
     }
 
+    if (!Array.isArray(match.events)) match.events = [];
     match.events.push({
       type,
       minute: Number(minute),
@@ -556,9 +682,11 @@ const addMatchEvent = async (req, res, next) => {
     });
 
     if (type === 'GOAL' && autoIncrementScore) {
-      if (team.toString() === match.homeTeam.toString()) {
+      const homeId = (match.homeTeam?._id || match.homeTeam || '').toString();
+      const awayId = (match.awayTeam?._id || match.awayTeam || '').toString();
+      if (team.toString() === homeId) {
         match.homeScore += 1;
-      } else if (team.toString() === match.awayTeam.toString()) {
+      } else if (team.toString() === awayId) {
         match.awayScore += 1;
       }
     }
@@ -566,10 +694,12 @@ const addMatchEvent = async (req, res, next) => {
     match.updatedBy = req.user._id;
     await match.save();
 
-    const compDoc = await League.findById(match.league);
+    const compDoc = await League.findById(match.league?._id || match.league);
     if (compDoc && compDoc.standingsEnabled && match.status === 'FINISHED') {
       await tableService.recalculateTable(compDoc._id);
     }
+
+    invalidateMatchCaches();
 
     if (auditService && req.user) {
       await auditService.logActivity({
@@ -607,13 +737,15 @@ const deleteMatch = async (req, res, next) => {
       });
     }
 
-    const leagueId = match.league;
+    const leagueId = match.league?._id || match.league;
     await Match.findByIdAndDelete(id);
 
     const compDoc = await League.findById(leagueId);
     if (compDoc && compDoc.standingsEnabled) {
       await tableService.recalculateTable(leagueId);
     }
+
+    invalidateMatchCaches();
 
     if (auditService && req.user) {
       await auditService.logActivity({
@@ -636,6 +768,7 @@ const deleteMatch = async (req, res, next) => {
 
 module.exports = {
   getMatches,
+  getLiveScoreMatches,
   getMatchById,
   createMatch,
   updateMatch,

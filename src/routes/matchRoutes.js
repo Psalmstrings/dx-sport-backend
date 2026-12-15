@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const {
   getMatches,
+  getLiveScoreMatches,
   getMatchById,
   createMatch,
   updateMatch,
@@ -15,6 +16,7 @@ const { authorize } = require('../middlewares/roleMiddleware');
 
 // Public endpoints
 router.get('/', getMatches);
+router.get('/live-score', getLiveScoreMatches);
 router.get('/:id', getMatchById);
 
 // Editor & Admin restricted endpoints

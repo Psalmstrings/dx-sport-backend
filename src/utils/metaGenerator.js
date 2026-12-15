@@ -506,6 +506,43 @@ function generateNewsHubMetaHtml(req = null) {
   });
 }
 
+function generateNpflMetaHtml(standings = [], league = null, req = null) {
+  const baseUrl = getBaseUrl(req);
+  const season = league?.season || '2025/2026';
+  const pageTitle = `NPFL — Nigeria Premier Football League (${season}) | ${SITE_NAME}`;
+
+  let topSummary = '';
+  if (Array.isArray(standings) && standings.length > 0) {
+    const leader = standings[0]?.team?.name || standings[0]?.team?.shortName || 'Leader';
+    const leaderPts = standings[0]?.points || 0;
+    topSummary = ` Current leader: ${leader} (${leaderPts} pts).`;
+  }
+
+  const description = `Dedicated Nigeria Premier Football League (NPFL) hub on DX SPORTS: live scores, official ${season} standings, fixtures, results, and match details.${topSummary}`;
+  const canonicalUrl = `${baseUrl}/npfl`;
+
+  const jsonLd = {
+    '@context': 'https://schema.org',
+    '@type': 'SportsOrganization',
+    name: `Nigeria Premier Football League (NPFL) - ${SITE_NAME}`,
+    url: canonicalUrl,
+    logo: league?.logo ? toAbsoluteImageUrl(league.logo, baseUrl) : DEFAULT_OG_IMAGE,
+    description
+  };
+
+  return renderHtmlShell({
+    pageTitle: escapeHtml(pageTitle),
+    description: escapeHtml(description),
+    canonicalUrl,
+    ogType: 'website',
+    ogImage: league?.logo ? toAbsoluteImageUrl(league.logo, baseUrl) : DEFAULT_OG_IMAGE,
+    ogImageType: DEFAULT_OG_IMAGE_TYPE,
+    author: SITE_NAME,
+    jsonLd,
+    initialRoute: { type: 'NPFL' }
+  });
+}
+
 function generateDefaultMetaHtml(req = null) {
   return generateMetaHtml(null, null, req);
 }
@@ -516,6 +553,7 @@ module.exports = {
   generateFixtureMetaHtml,
   generateFixturesCenterMetaHtml,
   generateTableMetaHtml,
+  generateNpflMetaHtml,
   generateDefaultMetaHtml,
   getBaseUrl
 };

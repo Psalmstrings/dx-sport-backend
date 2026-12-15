@@ -16,11 +16,12 @@ const matchEventSchema = new mongoose.Schema(
 const normalizeStatus = (status) => {
   if (!status) return 'UPCOMING';
   const s = String(status).trim().toUpperCase();
-  if (['FINISHED', 'COMPLETED', 'FT', 'FULL TIME', 'FULLTIME'].includes(s)) return 'FINISHED';
-  if (['UPCOMING', 'SCHEDULED', 'NOT_STARTED'].includes(s)) return 'UPCOMING';
-  if (['LIVE', 'IN_PROGRESS', 'IN PROGRESS'].includes(s)) return 'LIVE';
-  if (['POSTPONED'].includes(s)) return 'POSTPONED';
-  if (['CANCELLED', 'CANCELED'].includes(s)) return 'CANCELLED';
+  if (['FINISHED', 'COMPLETED', 'FT', 'FULL TIME', 'FULLTIME', 'AET', 'PEN_FT', 'ENDED'].includes(s)) return 'FINISHED';
+  if (['UPCOMING', 'SCHEDULED', 'NOT_STARTED', 'NOT STARTED', 'TIMED', 'NS', 'TBD'].includes(s)) return 'UPCOMING';
+  if (['LIVE', 'IN_PROGRESS', 'IN PROGRESS', 'IN_PLAY', 'IN PLAY', '1H', '2H', 'HT', 'HALFTIME', 'HALF_TIME', 'ET', 'PAUSED'].includes(s)) return 'LIVE';
+  if (['POSTPONED', 'PPD', 'PST', 'DELAYED'].includes(s)) return 'POSTPONED';
+  if (['CANCELLED', 'CANCELED', 'CANC', 'VOID'].includes(s)) return 'CANCELLED';
+  if (['ABANDONED', 'ABD', 'INTERRUPTED', 'SUSPENDED'].includes(s)) return 'ABANDONED';
   return s;
 };
 
@@ -31,10 +32,11 @@ const matchSchema = new mongoose.Schema(
     awayTeam: { type: mongoose.Schema.Types.ObjectId, ref: 'Team', required: true },
     matchDate: { type: Date, required: true },
     venue: { type: String, default: '' },
+    matchweek: { type: Number, default: null },
     status: {
       type: String,
       set: normalizeStatus,
-      enum: ['UPCOMING', 'LIVE', 'FINISHED', 'COMPLETED', 'POSTPONED', 'CANCELLED'],
+      enum: ['UPCOMING', 'LIVE', 'FINISHED', 'COMPLETED', 'POSTPONED', 'CANCELLED', 'ABANDONED'],
       default: 'UPCOMING'
     },
     homeScore: { type: Number, default: 0 },
@@ -42,7 +44,10 @@ const matchSchema = new mongoose.Schema(
     halfTimeHomeScore: { type: Number, default: 0 },
     halfTimeAwayScore: { type: Number, default: 0 },
     currentMinute: { type: Number, default: 0 },
+    period: { type: String, default: '' },
     events: [matchEventSchema],
+    statistics: { type: mongoose.Schema.Types.Mixed, default: null },
+    lineups: { type: mongoose.Schema.Types.Mixed, default: null },
     preview: { type: String, default: '' },
     report: { type: String, default: '' },
     updatedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' }
@@ -115,5 +120,7 @@ const MatchProxy = new Proxy(MongooseMatch, {
     return MongooseMatch[prop];
   }
 });
+
+MatchProxy.normalizeStatus = normalizeStatus;
 
 module.exports = MatchProxy;

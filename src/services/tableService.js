@@ -2,6 +2,7 @@ const Match = require('../models/Match');
 const Standings = require('../models/Standings');
 const Team = require('../models/Team');
 const League = require('../models/League');
+const apiCache = require('../utils/apiCache');
 
 class TableService {
   /**
@@ -222,6 +223,9 @@ class TableService {
     });
 
     await Promise.all(updateOperations);
+
+    apiCache.invalidatePrefix('npfl:');
+    apiCache.invalidatePrefix('matches:');
 
     // ---------------------------------------------------------
     // 10. Return fresh table
