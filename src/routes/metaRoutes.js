@@ -8,13 +8,102 @@ const Match = require('../models/Match');
 const Standings = require('../models/Standings');
 const League = require('../models/League');
 const {
+  generateHomeMetaHtml,
   generateMetaHtml,
   generateNewsHubMetaHtml,
   generateFixtureMetaHtml,
   generateFixturesCenterMetaHtml,
   generateTableMetaHtml,
-  generateNpflMetaHtml
+  generateNpflMetaHtml,
+  generateMediaMetaHtml
 } = require('../utils/metaGenerator');
+const {
+  generateRobotsTxt,
+  generateSitemapXml,
+  generateNewsSitemapXml
+} = require('../utils/sitemapGenerator');
+
+/**
+ * GET /robots.txt
+ */
+router.get('/robots.txt', (req, res) => {
+  res
+    .status(200)
+    .set('Content-Type', 'text/plain; charset=utf-8')
+    .set('Cache-Control', 'public, max-age=3600')
+    .send(generateRobotsTxt(req));
+});
+
+/**
+ * GET /sitemap.xml
+ */
+router.get('/sitemap.xml', async (req, res) => {
+  try {
+    const [posts, matches] = await Promise.all([
+      Post.find({ status: 'published' }).sort({ createdAt: -1 }).limit(1000),
+      Match.find({}).sort({ matchDate: -1 }).limit(500)
+    ]);
+    const xml = generateSitemapXml({ posts, matches }, req);
+    res
+      .status(200)
+      .set('Content-Type', 'application/xml; charset=utf-8')
+      .set('Cache-Control', 'public, max-age=600, stale-while-revalidate=1200')
+      .send(xml);
+  } catch (err) {
+    console.error('[MetaRoute] Error generating sitemap.xml:', err.message);
+    const xml = generateSitemapXml({ posts: [], matches: [] }, req);
+    res.status(200).set('Content-Type', 'application/xml; charset=utf-8').send(xml);
+  }
+});
+
+/**
+ * GET /news-sitemap.xml
+ */
+router.get('/news-sitemap.xml', async (req, res) => {
+  try {
+    const posts = await Post.find({ status: 'published' }).sort({ createdAt: -1 }).limit(1000);
+    const xml = generateNewsSitemapXml(posts, req);
+    res
+      .status(200)
+      .set('Content-Type', 'application/xml; charset=utf-8')
+      .set('Cache-Control', 'public, max-age=300, stale-while-revalidate=600')
+      .send(xml);
+  } catch (err) {
+    console.error('[MetaRoute] Error generating news-sitemap.xml:', err.message);
+    const xml = generateNewsSitemapXml([], req);
+    res.status(200).set('Content-Type', 'application/xml; charset=utf-8').send(xml);
+  }
+});
+
+/**
+ * GET /
+ * Server-rendered SEO metadata & crawlable summary for homepage.
+ */
+router.get('/', async (req, res) => {
+  try {
+    const npflLeague = await League.findOne({ code: 'NPFL' });
+    const [posts, matches, standings] = await Promise.all([
+      Post.find({ status: 'published' }).sort({ createdAt: -1 }).limit(10),
+      Match.find({ status: { $in: ['LIVE', 'UPCOMING'] } })
+        .populate('homeTeam awayTeam league')
+        .sort({ matchDate: 1 })
+        .limit(8),
+      npflLeague
+        ? Standings.find({ league: npflLeague._id }).populate('team').sort({ position: 1, points: -1 }).limit(10)
+        : Promise.resolve([])
+    ]);
+    const html = generateHomeMetaHtml({ posts, matches, standings }, req);
+    res
+      .status(200)
+      .set('Content-Type', 'text/html; charset=utf-8')
+      .set('Cache-Control', 'public, max-age=120, stale-while-revalidate=300')
+      .send(html);
+  } catch (err) {
+    console.error('[MetaRoute] Error generating home meta:', err.message);
+    const html = generateHomeMetaHtml({}, req);
+    res.status(200).set('Content-Type', 'text/html; charset=utf-8').send(html);
+  }
+});
 
 /**
  * GET /news
@@ -22,7 +111,8 @@ const {
  */
 router.get('/news', async (req, res) => {
   try {
-    const html = generateNewsHubMetaHtml(req);
+    const posts = await Post.find({ status: 'published' }).sort({ createdAt: -1 }).limit(12);
+    const html = generateNewsHubMetaHtml(req, posts);
     res
       .status(200)
       .set('Content-Type', 'text/html; charset=utf-8')
@@ -30,7 +120,7 @@ router.get('/news', async (req, res) => {
       .send(html);
   } catch (err) {
     console.error('[MetaRoute] Error generating news hub meta:', err.message);
-    const html = generateNewsHubMetaHtml(req);
+    const html = generateNewsHubMetaHtml(req, []);
     res.status(500).set('Content-Type', 'text/html; charset=utf-8').send(html);
   }
 });
@@ -168,11 +258,14 @@ router.get(['/table', '/table/:leagueCode', '/standings'], async (req, res) => {
 router.get('/npfl', async (req, res) => {
   try {
     const league = await League.findOne({ code: 'NPFL' });
-    const standings = league
-      ? await Standings.find({ league: league._id }).populate('team').sort({ position: 1, points: -1 })
-      : [];
+    const [standings, npflMatches] = league
+      ? await Promise.all([
+          Standings.find({ league: league._id }).populate('team').sort({ position: 1, points: -1 }),
+          Match.find({ league: league._id }).populate('homeTeam awayTeam league').sort({ matchDate: -1 }).limit(15)
+        ])
+      : [[], []];
 
-    const html = generateNpflMetaHtml(standings, league, req);
+    const html = generateNpflMetaHtml(standings, league, req, npflMatches);
     res
       .status(200)
       .set('Content-Type', 'text/html; charset=utf-8')
@@ -180,6 +273,24 @@ router.get('/npfl', async (req, res) => {
       .send(html);
   } catch (err) {
     console.error('[MetaRoute] Error generating NPFL meta:', err.message);
+    res.status(500).sendFile(require('path').join(__dirname, '../../public/index.html'));
+  }
+});
+
+/**
+ * GET /media
+ * Dynamic meta tags for sports media gallery.
+ */
+router.get('/media', async (req, res) => {
+  try {
+    const html = generateMediaMetaHtml(req);
+    res
+      .status(200)
+      .set('Content-Type', 'text/html; charset=utf-8')
+      .set('Cache-Control', 'public, max-age=300, stale-while-revalidate=600')
+      .send(html);
+  } catch (err) {
+    console.error('[MetaRoute] Error generating media meta:', err.message);
     res.status(500).sendFile(require('path').join(__dirname, '../../public/index.html'));
   }
 });

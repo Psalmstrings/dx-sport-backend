@@ -120,36 +120,95 @@ function escapeJsonLd(str) {
     .replace(/&/g, '\\u0026');
 }
 
-/**
- * Strip HTML tags and return plain text excerpt.
- */
-function toPlainText(html, maxLength = 160) {
-  if (!html) return '';
-  const text = html
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-  return text.length > maxLength ? text.slice(0, maxLength - 3) + '...' : text;
+const DEFAULT_KEYWORDS = 'Nigerian sport, Nigerian sports, Nigeria sports news, NPFL, Nigeria Premier Football League, NPFL standings, NPFL live scores, Super Eagles, Nigerian football, DX Sports, DXSportsbr, African football';
+
+function buildBreadcrumbLd(items = [], baseUrl = DEFAULT_SITE_URL) {
+  return {
+    '@context': 'https://schema.org',
+    '@type': 'BreadcrumbList',
+    itemListElement: items.map((item, idx) => ({
+      '@type': 'ListItem',
+      position: idx + 1,
+      name: item.name,
+      item: item.url.startsWith('http') ? item.url : `${baseUrl}${item.url}`
+    }))
+  };
+}
+
+function buildCoreOrgSchemas(baseUrl) {
+  return [
+    {
+      '@context': 'https://schema.org',
+      '@type': 'WebSite',
+      name: SITE_NAME,
+      alternateName: ['DX Sport', 'DX Sports Nigeria'],
+      url: `${baseUrl}/`,
+      inLanguage: 'en-NG',
+      potentialAction: {
+        '@type': 'SearchAction',
+        target: `${baseUrl}/news?q={search_term_string}`,
+        'query-input': 'required name=search_term_string'
+      }
+    },
+    {
+      '@context': 'https://schema.org',
+      '@type': 'NewsMediaOrganization',
+      name: SITE_NAME,
+      url: `${baseUrl}/`,
+      logo: {
+        '@type': 'ImageObject',
+        url: DEFAULT_OG_IMAGE,
+        width: 1200,
+        height: 630
+      },
+      areaServed: {
+        '@type': 'Country',
+        name: 'Nigeria'
+      },
+      sameAs: [
+        'https://www.facebook.com/DXSportsbr/',
+        'https://x.com/DXSportsbr',
+        'https://www.youtube.com/channel/UCKTdgZGovXp1D2pdu-G7taQ'
+      ]
+    }
+  ];
+}
+
+function buildCrawlerNavHtml(baseUrl) {
+  return `<nav aria-label="Primary Navigation">
+      <a href="${baseUrl}/">Home</a> |
+      <a href="${baseUrl}/npfl">NPFL</a> |
+      <a href="${baseUrl}/news">Nigerian Football News</a> |
+      <a href="${baseUrl}/fixtures">Live Scores &amp; Fixtures</a> |
+      <a href="${baseUrl}/table">NPFL Standings</a> |
+      <a href="${baseUrl}/media">Sports Media</a> |
+      <a href="${baseUrl}/academy">DX Football Academy</a>
+    </nav>`;
 }
 
 /**
- * Render standard HTML layout with meta tags.
+ * Render standard HTML layout with rich SEO meta tags, Schema.org JSON-LD, and crawler-friendly SSR content.
  */
 function renderHtmlShell({
   pageTitle,
   description,
   canonicalUrl,
+  keywords = DEFAULT_KEYWORDS,
   ogType = 'website',
   ogImage,
   ogImageType = 'image/png',
   author = SITE_NAME,
   jsonLd = null,
   initialRoute = null,
-  extraMeta = ''
+  extraMeta = '',
+  ssrBodyHtml = ''
 }) {
   const { scripts, links } = getAssetTags();
-  const jsonLdBlock = jsonLd
-    ? `  <script type="application/ld+json">\n${escapeJsonLd(JSON.stringify(jsonLd, null, 2))}\n  </script>`
+  const schemas = Array.isArray(jsonLd) ? jsonLd : (jsonLd ? [jsonLd] : []);
+  const jsonLdBlock = schemas.length > 0
+    ? schemas
+        .map((schema) => `  <script type="application/ld+json">\n${escapeJsonLd(JSON.stringify(schema, null, 2))}\n  </script>`)
+        .join('\n')
     : '';
 
   const initialRouteScript = initialRoute
@@ -160,7 +219,7 @@ function renderHtmlShell({
     : `  <script>window.__DX_INITIAL_ROUTE__ = null; window.__DX_INITIAL_SLUG__ = null;</script>`;
 
   return `<!DOCTYPE html>
-<html lang="en">
+<html lang="en-NG">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0" />
@@ -169,10 +228,17 @@ function renderHtmlShell({
   <title>${pageTitle}</title>
   <meta name="title" content="${pageTitle}" />
   <meta name="description" content="${description}" />
-  <meta name="robots" content="index, follow, max-image-preview:large" />
+  <meta name="keywords" content="${escapeHtml(keywords)}" />
+  <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1" />
+  <meta name="googlebot" content="index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1" />
   <meta name="author" content="${escapeHtml(author)}" />
   <meta name="theme-color" content="#000b3d" />
+  <meta name="geo.region" content="NG" />
+  <meta name="geo.placename" content="Nigeria" />
+  <meta http-equiv="content-language" content="en-NG" />
   <link rel="canonical" href="${canonicalUrl}" />
+  <link rel="alternate" hreflang="en-NG" href="${canonicalUrl}" />
+  <link rel="alternate" hreflang="en" href="${canonicalUrl}" />
 
   <!-- Microdata for WhatsApp / Telegram / iMessage -->
   <meta itemprop="name" content="${pageTitle}" />
@@ -191,7 +257,8 @@ function renderHtmlShell({
   <meta property="og:image:width" content="1200" />
   <meta property="og:image:height" content="630" />
   <meta property="og:image:alt" content="${pageTitle}" />
-  <meta property="og:locale" content="en_US" />
+  <meta property="og:locale" content="en_NG" />
+  <meta property="og:locale:alternate" content="en_US" />
 
 ${extraMeta}
 
@@ -208,6 +275,7 @@ ${extraMeta}
 
   <!-- Favicon -->
   <link rel="icon" type="image/png" href="/og-default.png" />
+  <link rel="apple-touch-icon" href="/og-default.png" />
 
   <!-- Schema.org JSON-LD -->
 ${jsonLdBlock}
@@ -224,10 +292,66 @@ ${initialRouteScript}
 ${links}
 </head>
 <body>
-  <div id="root"></div>
+  <div id="root">${ssrBodyHtml}</div>
 ${scripts}
 </body>
 </html>`;
+}
+
+/**
+ * 0. Homepage Meta HTML Generator
+ */
+function generateHomeMetaHtml({ posts = [], standings = [], matches = [] } = {}, req = null) {
+  const baseUrl = getBaseUrl(req);
+  const canonicalUrl = `${baseUrl}/`;
+  const pageTitle = `${SITE_NAME} — Nigerian Sports Hub | NPFL Live Scores, Super Eagles &amp; Football News`;
+  const description = 'DX Sports is Nigeria&#39;s premier sports and football portal — live NPFL scores, official Nigeria Premier Football League standings, Super Eagles updates, Nigerian sports news, transfer exclusives, and match highlights.';
+
+  const newsListHtml = posts.slice(0, 8).map((p) =>
+    `<li><a href="${baseUrl}/news/${encodeURIComponent(p.slug)}">${escapeHtml(p.title)}</a></li>`
+  ).join('');
+
+  const standingsHtml = standings.slice(0, 10).map((s, idx) => {
+    const teamName = s.team?.name || s.team?.shortName || 'Club';
+    return `<li>#${s.position || idx + 1} ${escapeHtml(teamName)} — ${s.points ?? 0} pts (${s.played ?? 0} P)</li>`;
+  }).join('');
+
+  const matchesHtml = matches.slice(0, 6).map((m) => {
+    const home = m.homeTeam?.name || m.homeTeam?.shortName || 'Home';
+    const away = m.awayTeam?.name || m.awayTeam?.shortName || 'Away';
+    return `<li><a href="${baseUrl}/match/${encodeURIComponent(String(m._id))}">${escapeHtml(home)} vs ${escapeHtml(away)} (${escapeHtml(m.status || 'UPCOMING')})</a></li>`;
+  }).join('');
+
+  const ssrBodyHtml = `<main style="background:#000726;color:#fff;font-family:Inter,sans-serif;padding:24px;max-width:1100px;margin:0 auto;">
+    <header><h1>DX SPORTS — Nigerian Sports, NPFL Live Scores &amp; Football News</h1>${buildCrawlerNavHtml(baseUrl)}</header>
+    <p>Follow live Nigerian sport updates, Nigeria Premier Football League (NPFL) fixtures and standings, Super Eagles headlines, and breaking football news.</p>
+    ${matchesHtml ? `<section><h2>Live &amp; Upcoming Football Matches</h2><ul>${matchesHtml}</ul></section>` : ''}
+    ${newsListHtml ? `<section><h2>Latest Nigerian Sports &amp; Football News</h2><ul>${newsListHtml}</ul></section>` : ''}
+    ${standingsHtml ? `<section><h2>Nigeria Premier Football League (NPFL) Standings</h2><ol>${standingsHtml}</ol></section>` : ''}
+  </main>`;
+
+  return renderHtmlShell({
+    pageTitle,
+    description,
+    canonicalUrl,
+    ogType: 'website',
+    ogImage: DEFAULT_OG_IMAGE,
+    ogImageType: DEFAULT_OG_IMAGE_TYPE,
+    author: SITE_NAME,
+    jsonLd: [
+      ...buildCoreOrgSchemas(baseUrl),
+      {
+        '@context': 'https://schema.org',
+        '@type': 'SportsOrganization',
+        name: 'DX SPORTS — Nigerian Football & NPFL Portal',
+        sport: 'Soccer',
+        url: `${baseUrl}/npfl`,
+        location: { '@type': 'Country', name: 'Nigeria' }
+      }
+    ],
+    initialRoute: null,
+    ssrBodyHtml
+  });
 }
 
 /**
@@ -236,6 +360,9 @@ ${scripts}
 function generateMetaHtml(post, slug, req = null) {
   const baseUrl = getBaseUrl(req);
   const isArticle = !!post;
+  if (!isArticle && !slug) {
+    return generateHomeMetaHtml({}, req);
+  }
 
   const canonicalUrl = isArticle
     ? `${baseUrl}/news/${post.slug}`
@@ -243,11 +370,11 @@ function generateMetaHtml(post, slug, req = null) {
 
   const pageTitle = isArticle
     ? `${escapeHtml(post.title)} | ${SITE_NAME}`
-    : `${SITE_NAME} — Official Sports Portal | Latest Football News & Live Scores`;
+    : `${SITE_NAME} — Nigerian Sports Hub | NPFL Live Scores, Super Eagles &amp; Football News`;
 
   const rawDescription = isArticle
     ? (post.summary || toPlainText(post.content, 160))
-    : 'DX Sports – Premium Nigerian and global football news portal. Live NPFL scores, Super Eagles updates, transfer gist, video highlights, and league standings.';
+    : 'DX Sports is Nigeria\'s premier sports and football portal — live NPFL scores, official Nigeria Premier Football League standings, Super Eagles updates, and breaking Nigerian sports news.';
   const description = escapeHtml(rawDescription.slice(0, 300));
 
   const rawImage = isArticle ? toAbsoluteImageUrl(post.coverImage || post.image || '', baseUrl) : DEFAULT_OG_IMAGE;
@@ -271,56 +398,68 @@ function generateMetaHtml(post, slug, req = null) {
   <meta property="article:section" content="${escapeHtml(category)}" />
 ${tagMetas}` : '';
 
+  const keywords = isArticle
+    ? [post.title, post.category, 'Nigerian sport', 'Nigerian football', 'NPFL', ...tags].filter(Boolean).join(', ')
+    : DEFAULT_KEYWORDS;
+
   const jsonLd = isArticle
-    ? {
-        '@context': 'https://schema.org',
-        '@type': 'NewsArticle',
-        headline: post.title,
-        description: rawDescription.slice(0, 300),
-        image: [ogImage],
-        datePublished: publishedTime,
-        dateModified: modifiedTime || publishedTime,
-        author: {
-          '@type': 'Person',
-          name: authorName
-        },
-        publisher: {
-          '@type': 'Organization',
-          name: SITE_NAME,
-          logo: {
-            '@type': 'ImageObject',
-            url: DEFAULT_OG_IMAGE
+    ? [
+        ...buildCoreOrgSchemas(baseUrl),
+        buildBreadcrumbLd([
+          { name: 'Home', url: '/' },
+          { name: 'News', url: '/news' },
+          { name: post.title, url: `/news/${post.slug}` }
+        ], baseUrl),
+        {
+          '@context': 'https://schema.org',
+          '@type': 'NewsArticle',
+          headline: post.title,
+          description: rawDescription.slice(0, 300),
+          image: [ogImage],
+          datePublished: publishedTime,
+          dateModified: modifiedTime || publishedTime,
+          inLanguage: 'en-NG',
+          author: {
+            '@type': 'Person',
+            name: authorName
+          },
+          publisher: {
+            '@type': 'Organization',
+            name: SITE_NAME,
+            logo: {
+              '@type': 'ImageObject',
+              url: DEFAULT_OG_IMAGE
+            }
+          },
+          mainEntityOfPage: {
+            '@type': 'WebPage',
+            '@id': canonicalUrl
           }
-        },
-        mainEntityOfPage: {
-          '@type': 'WebPage',
-          '@id': canonicalUrl
         }
-      }
-    : {
-        '@context': 'https://schema.org',
-        '@type': 'NewsMediaOrganization',
-        name: SITE_NAME,
-        url: baseUrl,
-        logo: DEFAULT_OG_IMAGE,
-        sameAs: [
-          'https://www.facebook.com/DXSportsbr/',
-          'https://x.com/DXSportsbr',
-          'https://www.youtube.com/channel/UCKTdgZGovXp1D2pdu-G7taQ'
-        ]
-      };
+      ]
+    : buildCoreOrgSchemas(baseUrl);
+
+  const ssrBodyHtml = isArticle
+    ? `<article style="background:#000726;color:#fff;font-family:Inter,sans-serif;padding:24px;max-width:900px;margin:0 auto;">
+        <header>${buildCrawlerNavHtml(baseUrl)}<h1>${escapeHtml(post.title)}</h1></header>
+        <p>${escapeHtml(rawDescription)}</p>
+        <div>${escapeHtml(toPlainText(post.content, 1200))}</div>
+      </article>`
+    : '';
 
   return renderHtmlShell({
     pageTitle,
     description,
     canonicalUrl,
+    keywords,
     ogType: isArticle ? 'article' : 'website',
     ogImage,
     ogImageType,
     author: authorName,
     jsonLd,
     initialRoute: isArticle ? { type: 'NEWS', slug: post.slug } : null,
-    extraMeta
+    extraMeta,
+    ssrBodyHtml
   });
 }
 
@@ -358,7 +497,7 @@ function generateFixtureMetaHtml(match, matchId, req = null) {
   const venueText = match.venue ? ` at ${match.venue}` : '';
   const description = match.status === 'FINISHED' || match.status === 'COMPLETED'
     ? `Full-time match result: ${homeTeamName} ${match.homeScore} - ${match.awayScore} ${awayTeamName} in ${leagueName}${venueText}. View match details, timeline, and highlights on DX SPORTS.`
-    : `Match preview & live updates for ${homeTeamName} vs ${awayTeamName} in ${leagueName} on ${formattedDate}${venueText}. Follow live scores, team news, and head-to-head stats on DX SPORTS.`;
+    : `Match preview & live updates for ${homeTeamName} vs ${awayTeamName} in ${leagueName} on ${formattedDate}${venueText}. Follow live Nigerian football scores and stats on DX SPORTS.`;
 
   const matchImage = match.homeTeam?.logo
     ? toAbsoluteImageUrl(match.homeTeam.logo, baseUrl)
@@ -366,41 +505,62 @@ function generateFixtureMetaHtml(match, matchId, req = null) {
 
   const canonicalUrl = `${baseUrl}/match/${match._id}`;
 
-  const jsonLd = {
-    '@context': 'https://schema.org',
-    '@type': 'SportsEvent',
-    name: `${homeTeamName} vs ${awayTeamName}`,
-    sport: 'Soccer',
-    startDate: match.matchDate ? new Date(match.matchDate).toISOString() : new Date().toISOString(),
-    location: {
-      '@type': 'Place',
-      name: match.venue || `${homeTeamName} Home Ground`
-    },
-    homeTeam: {
-      '@type': 'SportsTeam',
-      name: homeTeamName
-    },
-    awayTeam: {
-      '@type': 'SportsTeam',
-      name: awayTeamName
-    },
-    organizer: {
-      '@type': 'Organization',
-      name: leagueName,
-      url: baseUrl
+  const jsonLd = [
+    ...buildCoreOrgSchemas(baseUrl),
+    buildBreadcrumbLd([
+      { name: 'Home', url: '/' },
+      { name: 'Fixtures & Scores', url: '/fixtures' },
+      { name: `${homeTeamName} vs ${awayTeamName}`, url: `/match/${match._id}` }
+    ], baseUrl),
+    {
+      '@context': 'https://schema.org',
+      '@type': 'SportsEvent',
+      name: `${homeTeamName} vs ${awayTeamName}`,
+      sport: 'Soccer',
+      startDate: match.matchDate ? new Date(match.matchDate).toISOString() : new Date().toISOString(),
+      eventStatus: match.status === 'CANCELLED'
+        ? 'https://schema.org/EventCancelled'
+        : match.status === 'POSTPONED'
+          ? 'https://schema.org/EventPostponed'
+          : 'https://schema.org/EventScheduled',
+      location: {
+        '@type': 'Place',
+        name: match.venue || `${homeTeamName} Home Ground`
+      },
+      homeTeam: {
+        '@type': 'SportsTeam',
+        name: homeTeamName
+      },
+      awayTeam: {
+        '@type': 'SportsTeam',
+        name: awayTeamName
+      },
+      organizer: {
+        '@type': 'Organization',
+        name: leagueName,
+        url: baseUrl
+      }
     }
-  };
+  ];
+
+  const ssrBodyHtml = `<main style="background:#000726;color:#fff;font-family:Inter,sans-serif;padding:24px;max-width:900px;margin:0 auto;">
+    ${buildCrawlerNavHtml(baseUrl)}
+    <h1>${escapeHtml(homeTeamName)} vs ${escapeHtml(awayTeamName)} — ${escapeHtml(leagueName)}</h1>
+    <p>${escapeHtml(description)}</p>
+  </main>`;
 
   return renderHtmlShell({
     pageTitle: escapeHtml(pageTitle),
     description: escapeHtml(description),
     canonicalUrl,
+    keywords: `${homeTeamName}, ${awayTeamName}, ${leagueName}, Nigerian sport, NPFL live scores, DX Sports`,
     ogType: 'website',
     ogImage: matchImage,
     ogImageType: getMimeType(matchImage),
     author: SITE_NAME,
     jsonLd,
-    initialRoute: { type: 'FIXTURE', matchId: String(match._id) }
+    initialRoute: { type: 'FIXTURE', matchId: String(match._id) },
+    ssrBodyHtml
   });
 }
 
@@ -409,18 +569,30 @@ function generateFixtureMetaHtml(match, matchId, req = null) {
  */
 function generateFixturesCenterMetaHtml(req = null) {
   const baseUrl = getBaseUrl(req);
-  const pageTitle = `Live Football Fixtures, Results & Scores | ${SITE_NAME}`;
-  const description = 'Follow live NPFL, Premier League, Champions League and global football fixtures, kick-off times, matchday previews, and real-time scores on DX SPORTS.';
+  const pageTitle = `Live Football Fixtures, Nigerian Sports Scores &amp; Results | ${SITE_NAME}`;
+  const description = 'Follow live NPFL scores, Nigerian football fixtures, Premier League, Champions League kick-off times, and real-time results on DX SPORTS.';
   const canonicalUrl = `${baseUrl}/fixtures`;
 
-  const jsonLd = {
-    '@context': 'https://schema.org',
-    '@type': 'SportsOrganization',
-    name: SITE_NAME,
-    url: canonicalUrl,
-    logo: DEFAULT_OG_IMAGE,
-    description
-  };
+  const jsonLd = [
+    ...buildCoreOrgSchemas(baseUrl),
+    buildBreadcrumbLd([
+      { name: 'Home', url: '/' },
+      { name: 'Fixtures & Scores', url: '/fixtures' }
+    ], baseUrl),
+    {
+      '@context': 'https://schema.org',
+      '@type': 'CollectionPage',
+      name: pageTitle,
+      url: canonicalUrl,
+      description
+    }
+  ];
+
+  const ssrBodyHtml = `<main style="background:#000726;color:#fff;font-family:Inter,sans-serif;padding:24px;max-width:900px;margin:0 auto;">
+    ${buildCrawlerNavHtml(baseUrl)}
+    <h1>Live Nigerian Football Fixtures, Scores &amp; Results</h1>
+    <p>${escapeHtml(description)}</p>
+  </main>`;
 
   return renderHtmlShell({
     pageTitle,
@@ -431,7 +603,8 @@ function generateFixturesCenterMetaHtml(req = null) {
     ogImageType: DEFAULT_OG_IMAGE_TYPE,
     author: SITE_NAME,
     jsonLd,
-    initialRoute: { type: 'FIXTURES' }
+    initialRoute: { type: 'FIXTURES' },
+    ssrBodyHtml
   });
 }
 
@@ -441,7 +614,7 @@ function generateFixturesCenterMetaHtml(req = null) {
 function generateTableMetaHtml(standings = [], league = null, req = null) {
   const baseUrl = getBaseUrl(req);
   const leagueName = league?.name || league?.code || 'NPFL';
-  const pageTitle = `Official ${leagueName} League Table & Standings | ${SITE_NAME}`;
+  const pageTitle = `Official ${leagueName} League Table &amp; Standings | ${SITE_NAME}`;
 
   let topSummary = '';
   if (Array.isArray(standings) && standings.length > 0) {
@@ -450,17 +623,37 @@ function generateTableMetaHtml(standings = [], league = null, req = null) {
     topSummary = ` Currently topped by ${leader} with ${leaderPts} points.`;
   }
 
-  const description = `Check current ${leagueName} football standings, points table, matches played, goal differences, form guide, and league rankings on DX SPORTS.${topSummary}`;
+  const description = `Check current ${leagueName} Nigerian football standings, points table, matches played, goal differences, form guide, and league rankings on DX SPORTS.${topSummary}`;
   const canonicalUrl = `${baseUrl}/table`;
 
-  const jsonLd = {
-    '@context': 'https://schema.org',
-    '@type': 'SportsOrganization',
-    name: `${leagueName} Standings - ${SITE_NAME}`,
-    url: canonicalUrl,
-    logo: DEFAULT_OG_IMAGE,
-    description
-  };
+  const jsonLd = [
+    ...buildCoreOrgSchemas(baseUrl),
+    buildBreadcrumbLd([
+      { name: 'Home', url: '/' },
+      { name: 'NPFL Standings', url: '/table' }
+    ], baseUrl),
+    {
+      '@context': 'https://schema.org',
+      '@type': 'SportsOrganization',
+      name: `${leagueName} Standings - ${SITE_NAME}`,
+      sport: 'Soccer',
+      url: canonicalUrl,
+      logo: DEFAULT_OG_IMAGE,
+      description
+    }
+  ];
+
+  const standingsHtml = standings.slice(0, 20).map((s, idx) => {
+    const teamName = s.team?.name || s.team?.shortName || 'Club';
+    return `<li>#${s.position || idx + 1} ${escapeHtml(teamName)} — P:${s.played ?? 0} W:${s.won ?? 0} D:${s.drawn ?? 0} L:${s.lost ?? 0} GD:${s.goalDifference ?? 0} PTS:${s.points ?? 0}</li>`;
+  }).join('');
+
+  const ssrBodyHtml = `<main style="background:#000726;color:#fff;font-family:Inter,sans-serif;padding:24px;max-width:900px;margin:0 auto;">
+    ${buildCrawlerNavHtml(baseUrl)}
+    <h1>Official ${escapeHtml(leagueName)} Standings &amp; Table</h1>
+    <p>${escapeHtml(description)}</p>
+    ${standingsHtml ? `<ol>${standingsHtml}</ol>` : ''}
+  </main>`;
 
   return renderHtmlShell({
     pageTitle,
@@ -471,27 +664,45 @@ function generateTableMetaHtml(standings = [], league = null, req = null) {
     ogImageType: DEFAULT_OG_IMAGE_TYPE,
     author: SITE_NAME,
     jsonLd,
-    initialRoute: { type: 'TABLE' }
+    initialRoute: { type: 'TABLE' },
+    ssrBodyHtml
   });
 }
 
 /**
  * 5. General News Hub Meta HTML Generator
  */
-function generateNewsHubMetaHtml(req = null) {
+function generateNewsHubMetaHtml(req = null, posts = []) {
   const baseUrl = getBaseUrl(req);
-  const pageTitle = `Latest Football News, NPFL Updates & Transfers | ${SITE_NAME}`;
-  const description = 'Read the latest football news, NPFL match reports, Super Eagles headlines, European league updates, and transfer exclusives on DX SPORTS.';
+  const pageTitle = `Latest Nigerian Sports News, NPFL Updates &amp; Super Eagles | ${SITE_NAME}`;
+  const description = 'Read the latest Nigerian sports news, NPFL match reports, Super Eagles headlines, Nigerian athletes abroad, and transfer exclusives on DX SPORTS.';
   const canonicalUrl = `${baseUrl}/news`;
 
-  const jsonLd = {
-    '@context': 'https://schema.org',
-    '@type': 'NewsMediaOrganization',
-    name: `${SITE_NAME} - News Hub`,
-    url: canonicalUrl,
-    logo: DEFAULT_OG_IMAGE,
-    description
-  };
+  const jsonLd = [
+    ...buildCoreOrgSchemas(baseUrl),
+    buildBreadcrumbLd([
+      { name: 'Home', url: '/' },
+      { name: 'News', url: '/news' }
+    ], baseUrl),
+    {
+      '@context': 'https://schema.org',
+      '@type': 'CollectionPage',
+      name: `${SITE_NAME} - Nigerian Sports News Hub`,
+      url: canonicalUrl,
+      description
+    }
+  ];
+
+  const listHtml = Array.isArray(posts) && posts.length > 0
+    ? `<ul>${posts.slice(0, 12).map((p) => `<li><a href="${baseUrl}/news/${encodeURIComponent(p.slug)}">${escapeHtml(p.title)}</a></li>`).join('')}</ul>`
+    : '';
+
+  const ssrBodyHtml = `<main style="background:#000726;color:#fff;font-family:Inter,sans-serif;padding:24px;max-width:900px;margin:0 auto;">
+    ${buildCrawlerNavHtml(baseUrl)}
+    <h1>Latest Nigerian Sports &amp; Football News</h1>
+    <p>${escapeHtml(description)}</p>
+    ${listHtml}
+  </main>`;
 
   return renderHtmlShell({
     pageTitle,
@@ -502,14 +713,18 @@ function generateNewsHubMetaHtml(req = null) {
     ogImageType: DEFAULT_OG_IMAGE_TYPE,
     author: SITE_NAME,
     jsonLd,
-    initialRoute: { type: 'NEWS' }
+    initialRoute: { type: 'NEWS' },
+    ssrBodyHtml
   });
 }
 
-function generateNpflMetaHtml(standings = [], league = null, req = null) {
+/**
+ * 6. Dedicated NPFL Hub Meta HTML Generator
+ */
+function generateNpflMetaHtml(standings = [], league = null, req = null, matches = []) {
   const baseUrl = getBaseUrl(req);
   const season = league?.season || '2025/2026';
-  const pageTitle = `NPFL — Nigeria Premier Football League (${season}) | ${SITE_NAME}`;
+  const pageTitle = `NPFL — Nigeria Premier Football League (${season}) Live Scores, Table &amp; Fixtures | ${SITE_NAME}`;
 
   let topSummary = '';
   if (Array.isArray(standings) && standings.length > 0) {
@@ -518,42 +733,120 @@ function generateNpflMetaHtml(standings = [], league = null, req = null) {
     topSummary = ` Current leader: ${leader} (${leaderPts} pts).`;
   }
 
-  const description = `Dedicated Nigeria Premier Football League (NPFL) hub on DX SPORTS: live scores, official ${season} standings, fixtures, results, and match details.${topSummary}`;
+  const description = `Dedicated Nigeria Premier Football League (NPFL) hub on DX SPORTS: live NPFL scores, official ${season} league table, fixtures, results, and match details.${topSummary}`;
   const canonicalUrl = `${baseUrl}/npfl`;
 
-  const jsonLd = {
-    '@context': 'https://schema.org',
-    '@type': 'SportsOrganization',
-    name: `Nigeria Premier Football League (NPFL) - ${SITE_NAME}`,
-    url: canonicalUrl,
-    logo: league?.logo ? toAbsoluteImageUrl(league.logo, baseUrl) : DEFAULT_OG_IMAGE,
-    description
-  };
+  const jsonLd = [
+    ...buildCoreOrgSchemas(baseUrl),
+    buildBreadcrumbLd([
+      { name: 'Home', url: '/' },
+      { name: 'NPFL', url: '/npfl' }
+    ], baseUrl),
+    {
+      '@context': 'https://schema.org',
+      '@type': 'SportsOrganization',
+      name: `Nigeria Premier Football League (NPFL) - ${SITE_NAME}`,
+      sport: 'Soccer',
+      url: canonicalUrl,
+      logo: league?.logo ? toAbsoluteImageUrl(league.logo, baseUrl) : DEFAULT_OG_IMAGE,
+      location: { '@type': 'Country', name: 'Nigeria' },
+      description
+    }
+  ];
+
+  const standingsHtml = standings.slice(0, 20).map((s, idx) => {
+    const teamName = s.team?.name || s.team?.shortName || 'Club';
+    return `<li>#${s.position || idx + 1} ${escapeHtml(teamName)} — ${s.points ?? 0} pts</li>`;
+  }).join('');
+
+  const matchesHtml = Array.isArray(matches) && matches.length > 0
+    ? `<ul>${matches.slice(0, 10).map((m) => {
+        const home = m.homeTeam?.name || m.homeTeam?.shortName || 'Home';
+        const away = m.awayTeam?.name || m.awayTeam?.shortName || 'Away';
+        return `<li><a href="${baseUrl}/match/${encodeURIComponent(String(m._id))}">${escapeHtml(home)} vs ${escapeHtml(away)} (${escapeHtml(m.status || 'UPCOMING')})</a></li>`;
+      }).join('')}</ul>`
+    : '';
+
+  const ssrBodyHtml = `<main style="background:#000726;color:#fff;font-family:Inter,sans-serif;padding:24px;max-width:1000px;margin:0 auto;">
+    ${buildCrawlerNavHtml(baseUrl)}
+    <h1>Nigeria Premier Football League (NPFL) — ${escapeHtml(season)}</h1>
+    <p>${escapeHtml(description)}</p>
+    ${matchesHtml ? `<section><h2>NPFL Fixtures &amp; Results</h2>${matchesHtml}</section>` : ''}
+    ${standingsHtml ? `<section><h2>NPFL League Table</h2><ol>${standingsHtml}</ol></section>` : ''}
+  </main>`;
 
   return renderHtmlShell({
     pageTitle: escapeHtml(pageTitle),
     description: escapeHtml(description),
     canonicalUrl,
+    keywords: `NPFL, Nigeria Premier Football League, NPFL table ${season}, NPFL live scores, NPFL fixtures, Nigerian football, DX Sports`,
     ogType: 'website',
     ogImage: league?.logo ? toAbsoluteImageUrl(league.logo, baseUrl) : DEFAULT_OG_IMAGE,
     ogImageType: DEFAULT_OG_IMAGE_TYPE,
     author: SITE_NAME,
     jsonLd,
-    initialRoute: { type: 'NPFL' }
+    initialRoute: { type: 'NPFL' },
+    ssrBodyHtml
+  });
+}
+
+/**
+ * 7. Sports Media & Highlights Meta HTML Generator
+ */
+function generateMediaMetaHtml(req = null) {
+  const baseUrl = getBaseUrl(req);
+  const pageTitle = `Nigerian Sports Photos, Highlights &amp; Media Gallery | ${SITE_NAME}`;
+  const description = 'Explore Nigerian sports photography, Super Eagles matchday galleries, NPFL stadium moments, and football video highlights on DX SPORTS.';
+  const canonicalUrl = `${baseUrl}/media`;
+
+  const jsonLd = [
+    ...buildCoreOrgSchemas(baseUrl),
+    buildBreadcrumbLd([
+      { name: 'Home', url: '/' },
+      { name: 'Media', url: '/media' }
+    ], baseUrl),
+    {
+      '@context': 'https://schema.org',
+      '@type': 'CollectionPage',
+      name: pageTitle,
+      url: canonicalUrl,
+      description
+    }
+  ];
+
+  const ssrBodyHtml = `<main style="background:#000726;color:#fff;font-family:Inter,sans-serif;padding:24px;max-width:900px;margin:0 auto;">
+    ${buildCrawlerNavHtml(baseUrl)}
+    <h1>Nigerian Sports Media &amp; Highlights</h1>
+    <p>${escapeHtml(description)}</p>
+  </main>`;
+
+  return renderHtmlShell({
+    pageTitle,
+    description,
+    canonicalUrl,
+    ogType: 'website',
+    ogImage: DEFAULT_OG_IMAGE,
+    ogImageType: DEFAULT_OG_IMAGE_TYPE,
+    author: SITE_NAME,
+    jsonLd,
+    initialRoute: { type: 'MEDIA' },
+    ssrBodyHtml
   });
 }
 
 function generateDefaultMetaHtml(req = null) {
-  return generateMetaHtml(null, null, req);
+  return generateHomeMetaHtml({}, req);
 }
 
 module.exports = {
+  generateHomeMetaHtml,
   generateMetaHtml,
   generateNewsHubMetaHtml,
   generateFixtureMetaHtml,
   generateFixturesCenterMetaHtml,
   generateTableMetaHtml,
   generateNpflMetaHtml,
+  generateMediaMetaHtml,
   generateDefaultMetaHtml,
   getBaseUrl
 };

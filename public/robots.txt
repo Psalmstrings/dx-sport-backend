@@ -1,0 +1,7 @@
+User-agent: *
+Allow: /
+Disallow: /api/
+Disallow: /admin/
+
+Sitemap: https://dxsportz.com/sitemap.xml
+Sitemap: https://dxsportz.com/news-sitemap.xml
