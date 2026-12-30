@@ -18,6 +18,10 @@ const postSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
+postSchema.index({ status: 1, createdAt: -1 });
+postSchema.index({ category: 1, status: 1, createdAt: -1 });
+postSchema.index({ tags: 1, status: 1, createdAt: -1 });
+
 const MongoosePost = mongoose.model('Post', postSchema);
 const memoryPostColl = memoryStore.getCollection('posts');
 
@@ -58,6 +62,8 @@ const PostProxy = new Proxy(MongoosePost, {
         return (query) => {
           return {
             populate: function () { return this; },
+            select: function () { return this; },
+            lean: function () { return this; },
             then: async function (resolve, reject) {
               try {
                 const doc = await memoryPostColl.findOne(query);
@@ -77,6 +83,8 @@ const PostProxy = new Proxy(MongoosePost, {
         return (id) => {
           return {
             populate: function () { return this; },
+            select: function () { return this; },
+            lean: function () { return this; },
             then: async function (resolve, reject) {
               try {
                 const doc = await memoryPostColl.findById(id);
@@ -93,6 +101,13 @@ const PostProxy = new Proxy(MongoosePost, {
         };
       }
       if (prop === 'countDocuments') return memoryPostColl.countDocuments.bind(memoryPostColl);
+      if (prop === 'findOneAndUpdate') {
+        return async (query, updateData, options = {}) => {
+          const doc = await memoryPostColl.findOneAndUpdate(query, updateData, options);
+          if (!doc) return null;
+          return populateAuthor({ ...doc });
+        };
+      }
       if (prop === 'findByIdAndDelete') return memoryPostColl.findByIdAndDelete.bind(memoryPostColl);
     }
     return MongoosePost[prop];

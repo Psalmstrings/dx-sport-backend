@@ -721,9 +721,9 @@ function generateNewsHubMetaHtml(req = null, posts = []) {
 /**
  * 6. Dedicated NPFL Hub Meta HTML Generator
  */
-function generateNpflMetaHtml(standings = [], league = null, req = null, matches = []) {
+function generateNpflMetaHtml(standings = [], league = null, req = null, matches = [], subPath = '/npfl') {
   const baseUrl = getBaseUrl(req);
-  const season = league?.season || '2025/2026';
+  const season = league?.season || '2026/2027';
   const pageTitle = `NPFL — Nigeria Premier Football League (${season}) Live Scores, Table &amp; Fixtures | ${SITE_NAME}`;
 
   let topSummary = '';
@@ -734,7 +734,7 @@ function generateNpflMetaHtml(standings = [], league = null, req = null, matches
   }
 
   const description = `Dedicated Nigeria Premier Football League (NPFL) hub on DX SPORTS: live NPFL scores, official ${season} league table, fixtures, results, and match details.${topSummary}`;
-  const canonicalUrl = `${baseUrl}/npfl`;
+  const canonicalUrl = `${baseUrl}${subPath && subPath.startsWith('/npfl') ? subPath : '/npfl'}`;
 
   const jsonLd = [
     ...buildCoreOrgSchemas(baseUrl),

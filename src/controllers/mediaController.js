@@ -2,6 +2,7 @@ const path = require('path');
 const fs = require('fs');
 const Media = require('../models/Media');
 const auditService = require('../services/auditService');
+const apiCache = require('../utils/apiCache');
 const { isCloudinaryConfigured, uploadToCloudinary, deleteFromCloudinary } = require('../config/cloudinary');
 
 // @desc    Get media gallery items
@@ -10,36 +11,43 @@ const { isCloudinaryConfigured, uploadToCloudinary, deleteFromCloudinary } = req
 const getMedia = async (req, res, next) => {
   try {
     const { tag, search, page = 1, limit = 12 } = req.query;
+    const numericLimit = Math.min(Math.max(Number(limit) || 12, 1), 100);
+    const numericPage = Math.max(Number(page) || 1, 1);
+    const skip = (numericPage - 1) * numericLimit;
 
-    const query = {};
-    if (tag) query.tags = tag;
-    if (search) {
-      query.$or = [
-        { title: new RegExp(search, 'i') },
-        { caption: new RegExp(search, 'i') },
-        { filename: new RegExp(search, 'i') }
-      ];
-    }
+    const cacheKey = `media:list:${tag || ''}:${search || ''}:${numericPage}:${numericLimit}`;
+    const payload = await apiCache.getOrSet(cacheKey, 30000, async () => {
+      const query = {};
+      if (tag) query.tags = tag;
+      if (search) {
+        query.$or = [
+          { title: new RegExp(search, 'i') },
+          { caption: new RegExp(search, 'i') },
+          { filename: new RegExp(search, 'i') }
+        ];
+      }
 
-    const skip = (page - 1) * limit;
-
-    const [media, total] = await Promise.all([
-      Media.find(query)
+      const media = await Media.find(query)
         .populate('uploader', 'name email')
         .sort({ createdAt: -1 })
         .skip(skip)
-        .limit(Number(limit)),
-      Media.countDocuments(query)
-    ]);
+        .limit(numericLimit)
+        .lean();
 
-    res.status(200).json({
-      success: true,
-      count: media.length,
-      total,
-      page: Number(page),
-      totalPages: Math.ceil(total / limit),
-      media
+      const needsExactTotal = !(numericPage === 1 && media.length < numericLimit);
+      const total = needsExactTotal ? await Media.countDocuments(query) : media.length;
+
+      return {
+        success: true,
+        count: media.length,
+        total,
+        page: numericPage,
+        totalPages: Math.ceil(total / numericLimit),
+        media
+      };
     });
+
+    res.status(200).json(payload);
   } catch (error) {
     next(error);
   }
@@ -90,6 +98,8 @@ const uploadMedia = async (req, res, next) => {
       caption: caption || '',
       tags: Array.isArray(tags) ? tags : tags ? tags.split(',').map((t) => t.trim()) : []
     });
+
+    apiCache.invalidatePrefix('media:');
 
     await auditService.logActivity({
       userId: req.user._id,
@@ -145,6 +155,7 @@ const deleteMedia = async (req, res, next) => {
     }
 
     await Media.findByIdAndDelete(id);
+    apiCache.invalidatePrefix('media:');
 
     await auditService.logActivity({
       userId: req.user._id,

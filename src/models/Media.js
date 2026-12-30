@@ -17,6 +17,9 @@ const mediaSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
+mediaSchema.index({ createdAt: -1 });
+mediaSchema.index({ tags: 1, createdAt: -1 });
+
 const MongooseMedia = mongoose.model('Media', mediaSchema);
 const memoryMediaColl = memoryStore.getCollection('media');
 

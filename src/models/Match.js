@@ -55,6 +55,25 @@ const matchSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
+const isPostponedMatch = (match) => {
+  if (!match || typeof match !== 'object') return false;
+  if (normalizeStatus(match.status) === 'POSTPONED') return true;
+  if (match.isPostponed === true || match.postponed === true) return true;
+  if (/\b(postponed|ppd|pst)\b/i.test(String(match.period || ''))) return true;
+  if (/^\s*(postponed|ppd|pst)\s*$/i.test(String(match.venue || ''))) return true;
+  return false;
+};
+
+const resolveMatchStatus = (match) => {
+  if (!match) return 'UPCOMING';
+  if (isPostponedMatch(match)) return 'POSTPONED';
+  return normalizeStatus(match.status);
+};
+
+matchSchema.index({ league: 1, matchDate: -1 });
+matchSchema.index({ status: 1, matchDate: 1 });
+matchSchema.index({ matchDate: -1 });
+
 const MongooseMatch = mongoose.model('Match', matchSchema);
 const memoryMatchColl = memoryStore.getCollection('matches');
 
@@ -99,6 +118,7 @@ const MatchProxy = new Proxy(MongooseMatch, {
           return {
             populate: function () { return this; },
             select: function () { return this; },
+            lean: function () { return this; },
             then: async function (resolve, reject) {
               try {
                 const doc = await memoryMatchColl.findById(id);
@@ -122,5 +142,7 @@ const MatchProxy = new Proxy(MongooseMatch, {
 });
 
 MatchProxy.normalizeStatus = normalizeStatus;
+MatchProxy.isPostponedMatch = isPostponedMatch;
+MatchProxy.resolveMatchStatus = resolveMatchStatus;
 
 module.exports = MatchProxy;

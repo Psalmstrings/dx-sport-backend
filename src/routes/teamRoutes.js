@@ -1,6 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const {
+  getTeamLogo,
   getTeams,
   getTeamById,
   createTeam,
@@ -13,6 +14,7 @@ const { protect } = require('../middlewares/authMiddleware');
 const { authorize } = require('../middlewares/roleMiddleware');
 
 router.get('/', getTeams);
+router.get('/:id/logo', getTeamLogo);
 router.get('/:id', getTeamById);
 router.post('/', protect, authorize('admin', 'editor'), createTeam);
 router.put('/:id', protect, authorize('admin', 'editor'), updateTeam);

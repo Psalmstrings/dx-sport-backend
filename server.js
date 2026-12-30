@@ -1,4 +1,5 @@
 const path = require('path');
+const zlib = require('zlib');
 const express = require('express');
 const cors = require('cors');
 const dotenv = require('dotenv');
@@ -24,6 +25,56 @@ const metaRoutes = require('./src/routes/metaRoutes');
 const analyticsRoutes = require('./src/routes/analyticsRoutes');
 
 const app = express();
+
+// Lightweight built-in gzip compression for API JSON & HTML/XML responses > 1 KB
+app.use((req, res, next) => {
+  const acceptEncoding = req.headers['accept-encoding'] || '';
+  if (!/\bgzip\b/i.test(acceptEncoding)) {
+    return next();
+  }
+
+  const origSend = res.send.bind(res);
+  res.send = function (body) {
+    if (res.headersSent || res.getHeader('Content-Encoding')) {
+      return origSend(body);
+    }
+
+    const contentType = String(res.getHeader('Content-Type') || '');
+    const isCompressibleType =
+      !contentType ||
+      /json|text|javascript|xml|svg/i.test(contentType);
+
+    if (!isCompressibleType || body === undefined || body === null) {
+      return origSend(body);
+    }
+
+    const buf = Buffer.isBuffer(body)
+      ? body
+      : typeof body === 'string'
+        ? Buffer.from(body)
+        : Buffer.from(JSON.stringify(body));
+
+    if (buf.length < 1024) {
+      return origSend(body);
+    }
+
+    if (!contentType && typeof body === 'object' && !Buffer.isBuffer(body)) {
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    }
+
+    res.setHeader('Content-Encoding', 'gzip');
+    res.setHeader('Vary', 'Accept-Encoding');
+    res.removeHeader('Content-Length');
+    return zlib.gzip(buf, (err, compressed) => {
+      if (err) {
+        res.removeHeader('Content-Encoding');
+        return origSend(body);
+      }
+      return origSend(compressed);
+    });
+  };
+  next();
+});
 
 // Express Middlewares
 app.use(express.json({ limit: '10mb' }));
@@ -81,6 +132,37 @@ app.use(errorHandler);
 
 const PORT = process.env.PORT || 5000;
 
+// Pre-warm high-traffic public endpoint caches immediately after startup
+const warmPublicCaches = async () => {
+  try {
+    const noopRes = {
+      statusCode: 200,
+      set() { return this; },
+      status(code) { this.statusCode = code; return this; },
+      json() { return this; },
+      send() { return this; }
+    };
+    const { getPosts } = require('./src/controllers/postController');
+    const { getMatches, getLiveScoreMatches } = require('./src/controllers/matchController');
+    const { getNpflHub, getLeagues } = require('./src/controllers/leagueController');
+    const { getStandings } = require('./src/controllers/tableController');
+    const { getMedia } = require('./src/controllers/mediaController');
+
+    await Promise.allSettled([
+      getPosts({ query: { limit: 100 } }, noopRes, () => {}),
+      getMatches({ query: { limit: 100 } }, noopRes, () => {}),
+      getLiveScoreMatches({ query: {} }, noopRes, () => {}),
+      getNpflHub({ query: {} }, noopRes, () => {}),
+      getLeagues({ query: { activeOnly: 'true' } }, noopRes, () => {}),
+      getStandings({ params: { leagueId: 'current' } }, noopRes, () => {}),
+      getMedia({ query: {} }, noopRes, () => {})
+    ]);
+    console.log('[Cache] Public API caches pre-warmed.');
+  } catch (err) {
+    console.warn('[Cache] Cache pre-warm skipped:', err.message);
+  }
+};
+
 // Initialize Database & Start Server
 const startServer = async () => {
   await connectDB();
@@ -95,6 +177,7 @@ const startServer = async () => {
     console.log(`⚡ Environment: ${process.env.NODE_ENV || 'development'}`);
     console.log(`☁️ Cloudinary Storage: ${isCloudinaryConfigured() ? 'ENABLED & CONNECTED' : 'LOCAL FALLBACK (Set CLOUDINARY_* in .env)'}`);
     console.log(`=================================================`);
+    warmPublicCaches();
   });
 };
 

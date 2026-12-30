@@ -4,12 +4,20 @@ const Team = require('../models/Team');
 const tableService = require('../services/tableService');
 const auditService = require('../services/auditService');
 const apiCache = require('../utils/apiCache');
+const { compactPopulatedMatch } = require('../utils/responseHelpers');
 
 const normalizeStatus = Match.normalizeStatus;
+const resolveMatchStatus = Match.resolveMatchStatus || ((m) => normalizeStatus(m?.status));
+
+const POSTPONED_VENUE_REGEX = /^\s*(postponed|ppd|pst)\s*$/i;
+const POSTPONED_PERIOD_REGEX = /\b(postponed|ppd|pst)\b/i;
 
 const invalidateMatchCaches = () => {
   apiCache.invalidatePrefix('matches:');
   apiCache.invalidatePrefix('npfl:');
+  apiCache.invalidatePrefix('table:');
+  apiCache.invalidatePrefix('leagues:');
+  apiCache.invalidatePrefix('meta:');
 };
 
 const populateMatchQuery = (queryBuilder) =>
@@ -34,51 +42,76 @@ const getMatches = async (req, res, next) => {
       limit = 100
     } = req.query;
 
-    const query = {};
-    if (status) {
-      query.status = normalizeStatus(status);
-    } else if (statuses) {
-      const list = String(statuses).split(',').map((s) => normalizeStatus(s)).filter(Boolean);
-      if (list.length > 0) query.status = { $in: list };
-    } else if (excludeStatuses) {
-      const list = String(excludeStatuses).split(',').map((s) => normalizeStatus(s)).filter(Boolean);
-      if (list.length > 0) query.status = { $nin: list };
-    }
-
-    if (league) query.league = league;
-    if (matchweek !== undefined && matchweek !== '') {
-      const mw = Number(matchweek);
-      if (!Number.isNaN(mw)) query.matchweek = mw;
-    }
-
-    if (date) {
-      const startOfDay = new Date(date);
-      startOfDay.setHours(0, 0, 0, 0);
-      const endOfDay = new Date(date);
-      endOfDay.setHours(23, 59, 59, 999);
-      query.matchDate = { $gte: startOfDay, $lte: endOfDay };
-    }
-
     const numericLimit = Math.min(Math.max(Number(limit) || 100, 1), 500);
     const numericPage = Math.max(Number(page) || 1, 1);
     const skip = (numericPage - 1) * numericLimit;
 
-    const [matches, total] = await Promise.all([
-      populateMatchQuery(Match.find(query))
+    const cacheKey = `matches:list:${status || ''}:${statuses || ''}:${excludeStatuses || ''}:${league || ''}:${date || ''}:${matchweek || ''}:${numericPage}:${numericLimit}`;
+
+    const payload = await apiCache.getOrSet(cacheKey, 15000, async () => {
+      const query = {};
+      const requestedStatusNorm = status ? normalizeStatus(status) : null;
+      const requestedStatusesList = statuses
+        ? String(statuses).split(',').map((s) => normalizeStatus(s)).filter(Boolean)
+        : null;
+
+      if (requestedStatusNorm) {
+        query.status = requestedStatusNorm;
+      } else if (requestedStatusesList && requestedStatusesList.length > 0) {
+        query.status = { $in: requestedStatusesList };
+      } else if (excludeStatuses) {
+        const list = String(excludeStatuses).split(',').map((s) => normalizeStatus(s)).filter(Boolean);
+        if (list.length > 0) query.status = { $nin: list };
+      }
+
+      if (requestedStatusNorm === 'UPCOMING' || (requestedStatusesList && requestedStatusesList.includes('UPCOMING') && !requestedStatusesList.includes('POSTPONED'))) {
+        query.$nor = [
+          { venue: POSTPONED_VENUE_REGEX },
+          { period: POSTPONED_PERIOD_REGEX },
+          { isPostponed: true },
+          { postponed: true }
+        ];
+      }
+
+      if (league) query.league = league;
+      if (matchweek !== undefined && matchweek !== '') {
+        const mw = Number(matchweek);
+        if (!Number.isNaN(mw)) query.matchweek = mw;
+      }
+
+      if (date) {
+        const startOfDay = new Date(date);
+        startOfDay.setHours(0, 0, 0, 0);
+        const endOfDay = new Date(date);
+        endOfDay.setHours(23, 59, 59, 999);
+        query.matchDate = { $gte: startOfDay, $lte: endOfDay };
+      }
+
+      const rawMatches = await populateMatchQuery(Match.find(query))
         .sort({ matchDate: -1 })
         .skip(skip)
-        .limit(numericLimit),
-      Match.countDocuments(query)
-    ]);
+        .limit(numericLimit)
+        .lean();
 
-    res.status(200).json({
-      success: true,
-      count: matches.length,
-      total,
-      page: numericPage,
-      totalPages: Math.ceil(total / numericLimit),
-      matches
+      let matches = rawMatches.map((m) => compactPopulatedMatch(m, resolveMatchStatus));
+      if (requestedStatusNorm === 'UPCOMING') {
+        matches = matches.filter((m) => m.status === 'UPCOMING');
+      }
+
+      const needsExactTotal = !(numericPage === 1 && rawMatches.length < numericLimit);
+      const total = needsExactTotal ? await Match.countDocuments(query) : matches.length;
+
+      return {
+        success: true,
+        count: matches.length,
+        total,
+        page: numericPage,
+        totalPages: Math.ceil(total / numericLimit),
+        matches
+      };
     });
+
+    res.status(200).json(payload);
   } catch (error) {
     next(error);
   }
@@ -90,63 +123,70 @@ const getMatches = async (req, res, next) => {
 const getLiveScoreMatches = async (req, res, next) => {
   try {
     const cacheKey = 'matches:live-score';
-    const cached = apiCache.get(cacheKey);
-    if (cached) {
-      return res.status(200).json(cached);
-    }
+    const payload = await apiCache.getOrSet(cacheKey, 10000, async () => {
+      const candidates = await populateMatchQuery(
+        Match.find({
+          status: { $nin: ['FINISHED', 'COMPLETED', 'POSTPONED', 'CANCELLED', 'ABANDONED'] },
+          $nor: [
+            { venue: POSTPONED_VENUE_REGEX },
+            { period: POSTPONED_PERIOD_REGEX },
+            { isPostponed: true },
+            { postponed: true }
+          ]
+        })
+      )
+        .sort({ matchDate: 1 })
+        .lean();
 
-    const candidates = await populateMatchQuery(
-      Match.find({
-        status: { $nin: ['FINISHED', 'COMPLETED', 'POSTPONED', 'CANCELLED', 'ABANDONED'] }
-      })
-    ).sort({ matchDate: 1 });
+      const seen = new Set();
+      const liveMatches = [];
+      const upcomingMatches = [];
 
-    const seen = new Set();
-    const liveMatches = [];
-    const upcomingMatches = [];
+      for (const raw of candidates) {
+        const id = (raw._id || '').toString();
+        if (id && seen.has(id)) continue;
+        if (id) seen.add(id);
 
-    for (const m of candidates) {
-      const id = (m._id || '').toString();
-      if (id && seen.has(id)) continue;
-      if (id) seen.add(id);
+        const norm = resolveMatchStatus(raw);
+        if (norm !== 'LIVE' && norm !== 'UPCOMING') continue;
 
-      const norm = normalizeStatus(m.status);
-      if (norm === 'LIVE') {
-        liveMatches.push(m);
-      } else if (norm === 'UPCOMING') {
-        upcomingMatches.push(m);
+        const m = compactPopulatedMatch(raw, resolveMatchStatus);
+        if (norm === 'LIVE') {
+          liveMatches.push(m);
+        } else {
+          upcomingMatches.push(m);
+        }
       }
-    }
 
-    // Ongoing matches sorted by highest currentMinute / most recent matchDate
-    liveMatches.sort((a, b) => {
-      const minDiff = (Number(b.currentMinute) || 0) - (Number(a.currentMinute) || 0);
-      if (minDiff !== 0) return minDiff;
-      const dateA = a.matchDate ? new Date(a.matchDate).getTime() : 0;
-      const dateB = b.matchDate ? new Date(b.matchDate).getTime() : 0;
-      return dateB - dateA;
+      // Ongoing matches sorted by highest currentMinute / most recent matchDate
+      liveMatches.sort((a, b) => {
+        const minDiff = (Number(b.currentMinute) || 0) - (Number(a.currentMinute) || 0);
+        if (minDiff !== 0) return minDiff;
+        const dateA = a.matchDate ? new Date(a.matchDate).getTime() : 0;
+        const dateB = b.matchDate ? new Date(b.matchDate).getTime() : 0;
+        return dateB - dateA;
+      });
+
+      // Upcoming matches strictly chronological (nearest kickoff first)
+      upcomingMatches.sort((a, b) => {
+        const dateA = a.matchDate ? new Date(a.matchDate).getTime() : Infinity;
+        const dateB = b.matchDate ? new Date(b.matchDate).getTime() : Infinity;
+        return dateA - dateB;
+      });
+
+      const matches = [...liveMatches, ...upcomingMatches];
+      return {
+        success: true,
+        count: matches.length,
+        liveCount: liveMatches.length,
+        upcomingCount: upcomingMatches.length,
+        liveMatches,
+        upcomingMatches,
+        matches,
+        updatedAt: new Date().toISOString()
+      };
     });
 
-    // Upcoming matches strictly chronological (nearest kickoff first)
-    upcomingMatches.sort((a, b) => {
-      const dateA = a.matchDate ? new Date(a.matchDate).getTime() : Infinity;
-      const dateB = b.matchDate ? new Date(b.matchDate).getTime() : Infinity;
-      return dateA - dateB;
-    });
-
-    const matches = [...liveMatches, ...upcomingMatches];
-    const payload = {
-      success: true,
-      count: matches.length,
-      liveCount: liveMatches.length,
-      upcomingCount: upcomingMatches.length,
-      liveMatches,
-      upcomingMatches,
-      matches,
-      updatedAt: new Date().toISOString()
-    };
-
-    apiCache.set(cacheKey, payload, 10000);
     res.set('Cache-Control', 'no-store, no-cache, must-revalidate');
     res.status(200).json(payload);
   } catch (error) {
@@ -159,18 +199,21 @@ const getLiveScoreMatches = async (req, res, next) => {
 // @access  Public
 const getMatchById = async (req, res, next) => {
   try {
-    const match = await Match.findById(req.params.id)
+    const rawMatch = await Match.findById(req.params.id)
       .populate('homeTeam', 'name shortName code logo stadium city country')
       .populate('awayTeam', 'name shortName code logo stadium city country')
       .populate('league', 'name shortName season code type logo standingsEnabled isActive')
-      .populate('updatedBy', 'name email role');
+      .populate('updatedBy', 'name email role')
+      .lean();
 
-    if (!match) {
+    if (!rawMatch) {
       return res.status(404).json({
         success: false,
         message: 'Match not found'
       });
     }
+
+    const match = compactPopulatedMatch(rawMatch, resolveMatchStatus);
 
     res.status(200).json({
       success: true,
@@ -278,14 +321,21 @@ const createMatch = async (req, res, next) => {
       });
     }
 
-    const initialStatus = normalizeStatus(status || 'UPCOMING');
+    let initialStatus = normalizeStatus(status || 'UPCOMING');
+    let cleanVenue = venue || homeDoc.stadium || '';
+    if (initialStatus === 'UPCOMING' && (POSTPONED_VENUE_REGEX.test(cleanVenue) || POSTPONED_PERIOD_REGEX.test(period || ''))) {
+      initialStatus = 'POSTPONED';
+      if (POSTPONED_VENUE_REGEX.test(cleanVenue)) {
+        cleanVenue = homeDoc.stadium || '';
+      }
+    }
 
     const match = await Match.create({
       league: compDoc._id,
       homeTeam: homeDoc._id,
       awayTeam: awayDoc._id,
       matchDate: new Date(matchDate),
-      venue: venue || homeDoc.stadium || '',
+      venue: cleanVenue,
       matchweek: matchweek !== undefined && matchweek !== null && matchweek !== '' ? Number(matchweek) : null,
       preview: preview || '',
       status: initialStatus,
@@ -440,6 +490,12 @@ const updateMatch = async (req, res, next) => {
     if (period !== undefined) match.period = String(period || '').trim();
     if (statistics !== undefined) match.statistics = statistics;
     if (lineups !== undefined) match.lineups = lineups;
+    if (match.status === 'UPCOMING' && (POSTPONED_VENUE_REGEX.test(match.venue || '') || POSTPONED_PERIOD_REGEX.test(match.period || ''))) {
+      match.status = 'POSTPONED';
+      if (POSTPONED_VENUE_REGEX.test(match.venue || '')) {
+        match.venue = homeDoc.stadium || '';
+      }
+    }
     match.updatedBy = req.user._id;
 
     await match.save();

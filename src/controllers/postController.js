@@ -1,5 +1,12 @@
+const mongoose = require('mongoose');
 const Post = require('../models/Post');
 const auditService = require('../services/auditService');
+const apiCache = require('../utils/apiCache');
+
+const invalidatePostCaches = () => {
+  apiCache.invalidatePrefix('posts:');
+  apiCache.invalidatePrefix('meta:');
+};
 
 // Helper to generate slug from title
 const slugify = (text) => {
@@ -9,6 +16,8 @@ const slugify = (text) => {
     .trim()
     .replace(/[\s\W-]+/g, '-');
 };
+
+const escapeRegex = (str = '') => String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 const SITE_URL = process.env.SITE_URL || 'https://dxsportz.com';
 
@@ -33,6 +42,7 @@ const formatPostDoc = (doc) => {
   const rawImage = p.coverImage || p.image || '';
   p.image = toAbsoluteUrl(rawImage);
   p.coverImage = p.image;
+  p.views = Number(p.views ?? 0);
   return p;
 };
 
@@ -41,48 +51,75 @@ const formatPostDoc = (doc) => {
 // @access  Public
 const getPosts = async (req, res, next) => {
   try {
-    const { category, tag, search, status, page = 1, limit = 10 } = req.query;
-
-    const query = {};
-    if (category) query.category = category;
-    if (tag) query.tags = tag;
+    const { category, tag, search, status, fields, page = 1, limit = 100 } = req.query;
 
     // Public users only see published posts unless authenticated admin/editor explicitly asks for drafts
-    if (status && (req.user?.role === 'admin' || req.user?.role === 'editor')) {
-      query.status = status;
-    } else {
-      query.status = 'published';
-    }
+    const effectiveStatus = (status && (req.user?.role === 'admin' || req.user?.role === 'editor'))
+      ? status
+      : 'published';
 
-    if (search) {
-      query.$or = [
-        { title: new RegExp(search, 'i') },
-        { summary: new RegExp(search, 'i') },
-        { content: new RegExp(search, 'i') }
-      ];
-    }
+    const numericLimit = Math.min(Math.max(Number(limit) || 100, 1), 250);
+    const numericPage = Math.max(Number(page) || 1, 1);
+    const skip = (numericPage - 1) * numericLimit;
 
-    const skip = (page - 1) * limit;
+    const cacheKey = `posts:list:${category || ''}:${tag || ''}:${search || ''}:${effectiveStatus}:${fields || ''}:${numericPage}:${numericLimit}`;
 
-    const [rawPosts, total] = await Promise.all([
-      Post.find(query)
+    const payload = await apiCache.getOrSet(cacheKey, 25000, async () => {
+      const andConditions = [];
+      if (category) {
+        const catRegex = new RegExp(`^${escapeRegex(category.trim())}$`, 'i');
+        andConditions.push({
+          $or: [{ category: catRegex }, { tags: catRegex }]
+        });
+      }
+      if (tag) {
+        andConditions.push({ tags: new RegExp(`^${escapeRegex(tag.trim())}$`, 'i') });
+      }
+
+      if (search) {
+        const searchRegex = new RegExp(search, 'i');
+        andConditions.push({
+          $or: [
+            { title: searchRegex },
+            { summary: searchRegex },
+            { content: searchRegex }
+          ]
+        });
+      }
+
+      const query = { status: effectiveStatus };
+      if (andConditions.length === 1) {
+        Object.assign(query, andConditions[0]);
+      } else if (andConditions.length > 1) {
+        query.$and = andConditions;
+      }
+
+      let dbQuery = Post.find(query)
         .populate('author', 'name email avatar')
         .sort({ createdAt: -1 })
         .skip(skip)
-        .limit(Number(limit)),
-      Post.countDocuments(query)
-    ]);
+        .limit(numericLimit);
 
-    const posts = rawPosts.map(formatPostDoc);
+      if (fields === 'summary') {
+        dbQuery = dbQuery.select('-content');
+      }
 
-    res.status(200).json({
-      success: true,
-      count: posts.length,
-      total,
-      page: Number(page),
-      totalPages: Math.ceil(total / limit),
-      posts
+      const rawPosts = await dbQuery.lean();
+      const posts = rawPosts.map(formatPostDoc);
+      const needsExactTotal = !(numericPage === 1 && rawPosts.length < numericLimit);
+      const total = needsExactTotal ? await Post.countDocuments(query) : posts.length;
+
+      return {
+        success: true,
+        count: posts.length,
+        total,
+        page: numericPage,
+        totalPages: Math.ceil(total / numericLimit),
+        posts
+      };
     });
+
+    res.status(200).json(payload);
   } catch (error) {
     next(error);
   }
@@ -93,26 +130,74 @@ const getPosts = async (req, res, next) => {
 // @access  Public
 const getPostBySlug = async (req, res, next) => {
   try {
-    const { slug } = req.params;
+    const cleanSlug = (req.params.slug || '').trim();
+    const post = await apiCache.getOrSet(`posts:slug:${cleanSlug.toLowerCase()}`, 30000, async () => {
+      const lookupConditions = [
+        { slug: new RegExp(`^${escapeRegex(cleanSlug)}$`, 'i') }
+      ];
+      if (mongoose.isValidObjectId(cleanSlug)) {
+        lookupConditions.push({ _id: cleanSlug });
+      }
 
-    const rawPost = await Post.findOne({ slug }).populate('author', 'name email avatar');
+      const rawPost = await Post.findOne({ $or: lookupConditions })
+        .populate('author', 'name email avatar')
+        .lean();
 
-    if (!rawPost) {
+      return rawPost ? formatPostDoc(rawPost) : null;
+    });
+
+    if (!post) {
       return res.status(404).json({
         success: false,
         message: 'Blog post not found'
       });
     }
 
-    // Increment view counter
-    rawPost.views += 1;
-    await rawPost.save({ validateBeforeSave: false });
-
-    const post = formatPostDoc(rawPost);
-
     res.status(200).json({
       success: true,
       post
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+// @desc    Record a single view for a published post (atomic $inc)
+// @route   POST /api/v1/posts/:slug/view
+// @access  Public
+const incrementPostView = async (req, res, next) => {
+  try {
+    const cleanSlug = (req.params.slug || '').trim();
+    if (!cleanSlug) {
+      return res.status(400).json({ success: false, message: 'Post identifier is required' });
+    }
+
+    const lookupConditions = [
+      { slug: new RegExp(`^${escapeRegex(cleanSlug)}$`, 'i') }
+    ];
+    if (mongoose.isValidObjectId(cleanSlug)) {
+      lookupConditions.push({ _id: cleanSlug });
+    }
+
+    const updatedPost = await Post.findOneAndUpdate(
+      { $or: lookupConditions },
+      { $inc: { views: 1 } },
+      { returnDocument: 'after' }
+    );
+
+    if (!updatedPost) {
+      return res.status(404).json({
+        success: false,
+        message: 'Blog post not found'
+      });
+    }
+
+    invalidatePostCaches();
+
+    res.status(200).json({
+      success: true,
+      slug: updatedPost.slug,
+      views: Number(updatedPost.views ?? 0)
     });
   } catch (error) {
     next(error);
@@ -142,6 +227,11 @@ const createPost = async (req, res, next) => {
     }
 
     const finalImage = coverImage || image || '';
+    const normalizedTags = Array.isArray(tags)
+      ? tags.map((t) => String(t).trim()).filter(Boolean)
+      : tags
+        ? String(tags).split(',').map((t) => t.trim()).filter(Boolean)
+        : [];
 
     const newPost = await Post.create({
       title,
@@ -150,12 +240,13 @@ const createPost = async (req, res, next) => {
       content,
       coverImage: finalImage,
       category: category || 'NEWS',
-      tags: Array.isArray(tags) ? tags : tags ? tags.split(',').map((t) => t.trim()) : [],
+      tags: normalizedTags,
       author: req.user._id,
       status: status || 'published'
     });
 
     const post = formatPostDoc(newPost);
+    invalidatePostCaches();
 
     await auditService.logActivity({
       userId: req.user._id,
@@ -220,10 +311,15 @@ const updatePost = async (req, res, next) => {
     if (category !== undefined) post.category = category;
     if (status !== undefined) post.status = status;
     if (tags !== undefined) {
-      post.tags = Array.isArray(tags) ? tags : tags.split(',').map((t) => t.trim());
+      post.tags = Array.isArray(tags)
+        ? tags.map((t) => String(t).trim()).filter(Boolean)
+        : tags
+          ? String(tags).split(',').map((t) => t.trim()).filter(Boolean)
+          : [];
     }
 
     await post.save();
+    invalidatePostCaches();
 
     await auditService.logActivity({
       userId: req.user._id,
@@ -268,6 +364,7 @@ const deletePost = async (req, res, next) => {
     }
 
     await Post.findByIdAndDelete(id);
+    invalidatePostCaches();
 
     await auditService.logActivity({
       userId: req.user._id,
@@ -290,6 +387,7 @@ const deletePost = async (req, res, next) => {
 module.exports = {
   getPosts,
   getPostBySlug,
+  incrementPostView,
   createPost,
   updatePost,
   deletePost

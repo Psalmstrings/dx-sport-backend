@@ -22,6 +22,8 @@ const {
   generateSitemapXml,
   generateNewsSitemapXml
 } = require('../utils/sitemapGenerator');
+const apiCache = require('../utils/apiCache');
+const tableService = require('../services/tableService');
 
 /**
  * GET /robots.txt
@@ -39,11 +41,13 @@ router.get('/robots.txt', (req, res) => {
  */
 router.get('/sitemap.xml', async (req, res) => {
   try {
-    const [posts, matches] = await Promise.all([
-      Post.find({ status: 'published' }).sort({ createdAt: -1 }).limit(1000),
-      Match.find({}).sort({ matchDate: -1 }).limit(500)
-    ]);
-    const xml = generateSitemapXml({ posts, matches }, req);
+    const xml = await apiCache.getOrSet('meta:sitemap', 300000, async () => {
+      const [posts, matches] = await Promise.all([
+        Post.find({ status: 'published' }).select('slug updatedAt createdAt').sort({ createdAt: -1 }).limit(1000).lean(),
+        Match.find({}).select('_id status updatedAt matchDate').sort({ matchDate: -1 }).limit(500).lean()
+      ]);
+      return generateSitemapXml({ posts, matches }, req);
+    });
     res
       .status(200)
       .set('Content-Type', 'application/xml; charset=utf-8')
@@ -61,8 +65,10 @@ router.get('/sitemap.xml', async (req, res) => {
  */
 router.get('/news-sitemap.xml', async (req, res) => {
   try {
-    const posts = await Post.find({ status: 'published' }).sort({ createdAt: -1 }).limit(1000);
-    const xml = generateNewsSitemapXml(posts, req);
+    const xml = await apiCache.getOrSet('meta:news-sitemap', 300000, async () => {
+      const posts = await Post.find({ status: 'published' }).select('slug title category tags createdAt').sort({ createdAt: -1 }).limit(1000).lean();
+      return generateNewsSitemapXml(posts, req);
+    });
     res
       .status(200)
       .set('Content-Type', 'application/xml; charset=utf-8')
@@ -81,18 +87,34 @@ router.get('/news-sitemap.xml', async (req, res) => {
  */
 router.get('/', async (req, res) => {
   try {
-    const npflLeague = await League.findOne({ code: 'NPFL' });
-    const [posts, matches, standings] = await Promise.all([
-      Post.find({ status: 'published' }).sort({ createdAt: -1 }).limit(10),
-      Match.find({ status: { $in: ['LIVE', 'UPCOMING'] } })
-        .populate('homeTeam awayTeam league')
-        .sort({ matchDate: 1 })
-        .limit(8),
-      npflLeague
-        ? Standings.find({ league: npflLeague._id }).populate('team').sort({ position: 1, points: -1 }).limit(10)
-        : Promise.resolve([])
-    ]);
-    const html = generateHomeMetaHtml({ posts, matches, standings }, req);
+    const html = await apiCache.getOrSet(`meta:home:${req.get('host') || 'default'}`, 60000, async () => {
+      const npflLeague = await tableService.getNpflLeague();
+      const [posts, rawMatches, standings] = await Promise.all([
+        Post.find({ status: 'published' }).select('title slug summary coverImage category createdAt').sort({ createdAt: -1 }).limit(10).lean(),
+        Match.find({
+          status: { $in: ['LIVE', 'UPCOMING'] },
+          $nor: [
+            { venue: /^\s*(postponed|ppd|pst)\s*$/i },
+            { period: /\b(postponed|ppd|pst)\b/i },
+            { isPostponed: true },
+            { postponed: true }
+          ]
+        })
+          .populate('homeTeam', 'name shortName code')
+          .populate('awayTeam', 'name shortName code')
+          .populate('league', 'name shortName code')
+          .sort({ matchDate: 1 })
+          .limit(8)
+          .lean(),
+        npflLeague ? tableService.getStandings(npflLeague._id) : Promise.resolve([])
+      ]);
+      const resolveStatus = Match.resolveMatchStatus || Match.normalizeStatus;
+      const matches = rawMatches.filter((m) => {
+        const s = resolveStatus(m);
+        return s === 'LIVE' || s === 'UPCOMING';
+      });
+      return generateHomeMetaHtml({ posts, matches, standings: standings.slice(0, 10) }, req);
+    });
     res
       .status(200)
       .set('Content-Type', 'text/html; charset=utf-8')
@@ -111,8 +133,10 @@ router.get('/', async (req, res) => {
  */
 router.get('/news', async (req, res) => {
   try {
-    const posts = await Post.find({ status: 'published' }).sort({ createdAt: -1 }).limit(12);
-    const html = generateNewsHubMetaHtml(req, posts);
+    const html = await apiCache.getOrSet(`meta:news-hub:${req.get('host') || 'default'}`, 60000, async () => {
+      const posts = await Post.find({ status: 'published' }).select('title slug summary coverImage category createdAt').sort({ createdAt: -1 }).limit(12).lean();
+      return generateNewsHubMetaHtml(req, posts);
+    });
     res
       .status(200)
       .set('Content-Type', 'text/html; charset=utf-8')
@@ -143,13 +167,13 @@ router.get('/news/:slug', async (req, res) => {
     let post = await Post.findOne({
       $or: queryConditions,
       status: 'published'
-    }).populate('author', 'name email');
+    }).populate('author', 'name email').lean();
 
     // Fallback if status field is omitted or varied in database
     if (!post) {
       post = await Post.findOne({
         $or: queryConditions
-      }).populate('author', 'name email');
+      }).populate('author', 'name email').lean();
     }
 
     if (!post) {
@@ -177,7 +201,7 @@ router.get('/news/:slug', async (req, res) => {
 router.get(['/match/:id', '/fixtures/:id'], async (req, res) => {
   const { id } = req.params;
   try {
-    const match = await Match.findById(id).populate('homeTeam awayTeam league');
+    const match = await Match.findById(id).populate('homeTeam awayTeam league').lean();
     if (!match) {
       const html = generateFixturesCenterMetaHtml(req);
       return res.status(200).set('Content-Type', 'text/html; charset=utf-8').send(html);
@@ -220,26 +244,28 @@ router.get('/fixtures', async (req, res) => {
  */
 router.get(['/table', '/table/:leagueCode', '/standings'], async (req, res) => {
   try {
-    let league = null;
     const { leagueCode } = req.params;
-    if (leagueCode) {
-      league = await League.findOne({
-        $or: [
-          { code: leagueCode.toUpperCase() },
-          { shortName: new RegExp(`^${leagueCode}$`, 'i') }
-        ]
-      });
-    }
+    const html = await apiCache.getOrSet(`meta:table:${leagueCode || 'NPFL'}:${req.get('host') || 'default'}`, 60000, async () => {
+      let league = null;
+      if (leagueCode) {
+        league = await League.findOne({
+          $or: [
+            { code: leagueCode.toUpperCase() },
+            { shortName: new RegExp(`^${leagueCode}$`, 'i') }
+          ]
+        }).lean();
+      }
 
-    if (!league) {
-      league = await League.findOne({ code: 'NPFL' });
-    }
+      if (!league) {
+        league = await tableService.getNpflLeague();
+      }
 
-    const standings = league
-      ? await Standings.find({ league: league._id }).populate('team').sort({ position: 1, points: -1 })
-      : await Standings.find().populate('team').sort({ position: 1, points: -1 }).limit(20);
+      const standings = league
+        ? await tableService.getStandings(league._id)
+        : await Standings.find().populate('team', 'name shortName code logo').sort({ position: 1, points: -1 }).limit(20).lean();
 
-    const html = generateTableMetaHtml(standings, league, req);
+      return generateTableMetaHtml(standings, league, req);
+    });
     res
       .status(200)
       .set('Content-Type', 'text/html; charset=utf-8')
@@ -252,20 +278,56 @@ router.get(['/table', '/table/:leagueCode', '/standings'], async (req, res) => {
 });
 
 /**
- * GET /npfl
- * Dynamic meta tags for dedicated NPFL hub.
+ * GET /npfl and /npfl/*
+ * Dynamic meta tags for dedicated NPFL hub and sub-routes.
  */
-router.get('/npfl', async (req, res) => {
+router.get(/^\/npfl(\/.*)?$/i, async (req, res) => {
   try {
-    const league = await League.findOne({ code: 'NPFL' });
-    const [standings, npflMatches] = league
-      ? await Promise.all([
-          Standings.find({ league: league._id }).populate('team').sort({ position: 1, points: -1 }),
-          Match.find({ league: league._id }).populate('homeTeam awayTeam league').sort({ matchDate: -1 }).limit(15)
-        ])
-      : [[], []];
+    const subPath = req.path;
+    const npflNewsMatch = subPath.match(/^\/npfl\/news\/([^/]+)\/?$/i);
+    if (npflNewsMatch && npflNewsMatch[1]) {
+      const cleanSlug = decodeURIComponent(npflNewsMatch[1]).trim();
+      const escaped = cleanSlug.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const queryConditions = [{ slug: new RegExp(`^${escaped}$`, 'i') }];
+      if (mongoose.isValidObjectId(cleanSlug)) {
+        queryConditions.push({ _id: cleanSlug });
+      }
+      const post = await Post.findOne({ $or: queryConditions }).populate('author', 'name email').lean();
+      if (post) {
+        const html = generateMetaHtml(post, cleanSlug, req);
+        return res.status(200).set('Content-Type', 'text/html; charset=utf-8').send(html);
+      }
+    }
 
-    const html = generateNpflMetaHtml(standings, league, req, npflMatches);
+    const npflMatchDetail = subPath.match(/^\/npfl\/(?:matches|fixtures)\/([^/]+)\/?$/i);
+    if (npflMatchDetail && npflMatchDetail[1]) {
+      const matchId = npflMatchDetail[1].trim();
+      if (mongoose.isValidObjectId(matchId)) {
+        const match = await Match.findById(matchId).populate('homeTeam awayTeam league').lean();
+        if (match) {
+          const html = generateFixtureMetaHtml(match, matchId, req);
+          return res.status(200).set('Content-Type', 'text/html; charset=utf-8').send(html);
+        }
+      }
+    }
+
+    const html = await apiCache.getOrSet(`meta:npfl:${subPath}:${req.get('host') || 'default'}`, 60000, async () => {
+      const league = await tableService.getNpflLeague();
+      const [standings, npflMatches] = league
+        ? await Promise.all([
+            tableService.getStandings(league._id),
+            Match.find({ league: league._id })
+              .populate('homeTeam', 'name shortName code')
+              .populate('awayTeam', 'name shortName code')
+              .populate('league', 'name shortName code')
+              .sort({ matchDate: -1 })
+              .limit(15)
+              .lean()
+          ])
+        : [[], []];
+
+      return generateNpflMetaHtml(standings, league, req, npflMatches, subPath);
+    });
     res
       .status(200)
       .set('Content-Type', 'text/html; charset=utf-8')

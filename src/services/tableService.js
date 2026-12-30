@@ -3,23 +3,26 @@ const Standings = require('../models/Standings');
 const Team = require('../models/Team');
 const League = require('../models/League');
 const apiCache = require('../utils/apiCache');
+const { compactStandingsRow } = require('../utils/responseHelpers');
 
 class TableService {
   /**
    * Helper to resolve the authoritative NPFL competition reference.
    */
   async getNpflLeague() {
-    let npfl = await League.findOne({ code: 'NPFL' });
-    if (!npfl) {
-      npfl = await League.findOne({ shortName: 'NPFL' });
-    }
-    if (!npfl) {
-      npfl = await League.findOne({ name: 'Nigeria Premier Football League' });
-    }
-    if (!npfl) {
-      npfl = await League.findOne({ name: /Nigeria Premier Football League/i });
-    }
-    return npfl;
+    return apiCache.getOrSet('leagues:npfl-doc', 60000, async () => {
+      let npfl = await League.findOne({ code: 'NPFL' }).lean();
+      if (!npfl) {
+        npfl = await League.findOne({ shortName: 'NPFL' }).lean();
+      }
+      if (!npfl) {
+        npfl = await League.findOne({ name: 'Nigeria Premier Football League' }).lean();
+      }
+      if (!npfl) {
+        npfl = await League.findOne({ name: /Nigeria Premier Football League/i }).lean();
+      }
+      return npfl;
+    });
   }
 
   /**
@@ -103,9 +106,10 @@ class TableService {
     const finishedMatches = await Match.find({
       league: targetLeague._id,
       status: { $in: ['FINISHED', 'COMPLETED'] }
-    }).sort({
-      matchDate: 1
-    });
+    })
+      .select('homeTeam awayTeam homeScore awayScore matchDate')
+      .sort({ matchDate: 1 })
+      .lean();
 
     // ---------------------------------------------------------
     // 5. Process finished matches
@@ -226,6 +230,9 @@ class TableService {
 
     apiCache.invalidatePrefix('npfl:');
     apiCache.invalidatePrefix('matches:');
+    apiCache.invalidatePrefix('table:');
+    apiCache.invalidatePrefix('leagues:');
+    apiCache.invalidatePrefix('meta:');
 
     // ---------------------------------------------------------
     // 10. Return fresh table
@@ -247,9 +254,13 @@ class TableService {
       actualLeagueId = npfl._id.toString();
     }
 
-    return await Standings.find({ league: actualLeagueId })
-      .populate('team', 'name shortName code logo stadium city country')
-      .sort({ position: 1 });
+    return apiCache.getOrSet(`table:rows:${actualLeagueId}`, 25000, async () => {
+      const rows = await Standings.find({ league: actualLeagueId })
+        .populate('team', 'name shortName code logo stadium city country')
+        .sort({ position: 1 })
+        .lean();
+      return rows.map(compactStandingsRow);
+    });
   }
 }
 

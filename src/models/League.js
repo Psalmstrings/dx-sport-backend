@@ -24,6 +24,7 @@ const leagueSchema = new mongoose.Schema(
 
 // Prevent duplicate competition records by code / shortName
 leagueSchema.index({ code: 1 }, { unique: true });
+leagueSchema.index({ isActive: 1, createdAt: -1 });
 
 const MongooseLeague = mongoose.model('League', leagueSchema);
 const memoryLeagueColl = memoryStore.getCollection('leagues');

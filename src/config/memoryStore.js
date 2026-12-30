@@ -36,6 +36,16 @@ class MemoryCollection {
 
   _matchesQuery(doc, query = {}) {
     for (const key of Object.keys(query)) {
+      if (key === '$and' && Array.isArray(query.$and)) {
+        const matchesAnd = query.$and.every((subQuery) => this._matchesQuery(doc, subQuery));
+        if (!matchesAnd) return false;
+        continue;
+      }
+      if (key === '$nor' && Array.isArray(query.$nor)) {
+        const matchesAny = query.$nor.some((subQuery) => this._matchesQuery(doc, subQuery));
+        if (matchesAny) return false;
+        continue;
+      }
       if (key === '$or' && Array.isArray(query.$or)) {
         const matchesOr = query.$or.some((subQuery) => this._matchesQuery(doc, subQuery));
         if (!matchesOr) return false;
@@ -85,6 +95,12 @@ class MemoryCollection {
       populate: function () {
         return this;
       },
+      select: function () {
+        return this;
+      },
+      lean: function () {
+        return this;
+      },
       sort: function (sortObj) {
         if (!sortObj) return this;
         const keys = Object.keys(sortObj);
@@ -114,27 +130,48 @@ class MemoryCollection {
     return queryBuilder;
   }
 
-  async findOne(query = {}) {
-    const list = await this.find(query);
-    const doc = list[0] || null;
-    if (doc) {
-      doc.select = function () { return doc; };
-    }
-    return doc;
+  findOne(query = {}) {
+    const self = this;
+    return {
+      populate: function () { return this; },
+      select: function () { return this; },
+      lean: function () { return this; },
+      then: async function (resolve, reject) {
+        try {
+          const list = await self.find(query);
+          const doc = list[0] || null;
+          if (doc) {
+            doc.select = function () { return doc; };
+            doc.lean = function () { return doc; };
+          }
+          resolve(doc);
+        } catch (err) {
+          if (reject) reject(err);
+        }
+      }
+    };
   }
 
-  async findById(id) {
-    if (!id) return null;
-    const doc = this.documents.get(id.toString());
-    if (!doc) return null;
-
-    doc.populate = function () {
-      return this;
+  findById(id) {
+    const self = this;
+    return {
+      populate: function () { return this; },
+      select: function () { return this; },
+      lean: function () { return this; },
+      then: async function (resolve, reject) {
+        try {
+          if (!id) return resolve(null);
+          const doc = self.documents.get(id.toString());
+          if (!doc) return resolve(null);
+          doc.populate = function () { return this; };
+          doc.select = function () { return this; };
+          doc.lean = function () { return this; };
+          resolve(doc);
+        } catch (err) {
+          if (reject) reject(err);
+        }
+      }
     };
-    doc.select = function () {
-      return this;
-    };
-    return doc;
   }
 
   _applyUpdate(doc, updateData) {
@@ -142,6 +179,12 @@ class MemoryCollection {
 
     if (updateData.$set) {
       Object.assign(doc, updateData.$set);
+    }
+    if (updateData.$inc) {
+      for (const [field, delta] of Object.entries(updateData.$inc)) {
+        const current = Number(doc[field] ?? 0);
+        doc[field] = current + Number(delta || 0);
+      }
     }
     if (updateData.$addToSet) {
       for (const [field, val] of Object.entries(updateData.$addToSet)) {

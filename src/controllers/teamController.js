@@ -3,6 +3,55 @@ const Standings = require('../models/Standings');
 const League = require('../models/League');
 const tableService = require('../services/tableService');
 const auditService = require('../services/auditService');
+const apiCache = require('../utils/apiCache');
+const { compactTeamLogo } = require('../utils/responseHelpers');
+
+const invalidateTeamCaches = () => {
+  apiCache.invalidatePrefix('teams:');
+  apiCache.invalidatePrefix('matches:');
+  apiCache.invalidatePrefix('npfl:');
+  apiCache.invalidatePrefix('table:');
+  apiCache.invalidatePrefix('leagues:');
+  apiCache.invalidatePrefix('meta:');
+};
+
+// @desc    Serve team logo image (decodes inline data URIs with long browser caching)
+// @route   GET /api/v1/teams/:id/logo
+// @access  Public
+const getTeamLogo = async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    const cached = await apiCache.getOrSet(`teams:logo:${id}`, 3600000, async () => {
+      const team = await Team.findById(id);
+      if (!team || !team.logo) return { empty: true };
+      const raw = String(team.logo).trim();
+      const match = raw.match(/^data:(image\/[a-zA-Z0-9+.-]+);base64,(.+)$/s);
+      if (match) {
+        return {
+          mime: match[1],
+          buf: Buffer.from(match[2], 'base64')
+        };
+      }
+      return { redirect: raw };
+    });
+
+    res.set('Access-Control-Allow-Origin', '*');
+    res.set('Cross-Origin-Resource-Policy', 'cross-origin');
+
+    if (!cached || cached.empty) {
+      return res.status(404).end();
+    }
+    if (cached.redirect) {
+      return res.redirect(302, cached.redirect);
+    }
+
+    res.set('Content-Type', cached.mime);
+    res.set('Cache-Control', 'public, max-age=86400, stale-while-revalidate=604800');
+    return res.status(200).send(cached.buf);
+  } catch (error) {
+    next(error);
+  }
+};
 
 // @desc    Get all teams, filterable by competition, active status, search
 // @route   GET /api/v1/teams
@@ -12,50 +61,33 @@ const getTeams = async (req, res, next) => {
     const { competition, league, activeOnly, search } = req.query;
     const targetComp = competition || league;
 
-    const query = {};
-    if (activeOnly === 'true') {
-      query.isActive = true;
-    }
-    if (targetComp) {
-      query.competitions = targetComp;
-    }
-    if (search) {
-      const regex = new RegExp(search.trim(), 'i');
-      query.$or = [{ name: regex }, { shortName: regex }, { code: regex }];
-    }
+    const cacheKey = `teams:list:${targetComp || ''}:${activeOnly || ''}:${search || ''}`;
+    const populatedTeams = await apiCache.getOrSet(cacheKey, 30000, async () => {
+      const query = {};
+      if (activeOnly === 'true') {
+        query.isActive = true;
+      }
+      if (targetComp) {
+        query.competitions = targetComp;
+      }
+      if (search) {
+        const regex = new RegExp(search.trim(), 'i');
+        query.$or = [{ name: regex }, { shortName: regex }, { code: regex }];
+      }
 
-    const teams = await Team.find(query).sort({ name: 1 });
+      const teams = await Team.find(query)
+        .populate('competitions', 'name shortName code type standingsEnabled isActive')
+        .sort({ name: 1 })
+        .lean();
 
-    // Populate competitions on each team
-    const populatedTeams = await Promise.all(
-      teams.map(async (t) => {
-        const teamObj = typeof t.toObject === 'function' ? t.toObject() : { ...t };
-        if (Array.isArray(t.competitions) && t.competitions.length > 0) {
-          const comps = await Promise.all(
-            t.competitions.map(async (cId) => {
-              if (cId && typeof cId === 'object' && cId.name) return cId;
-              const found = await League.findById(cId);
-              if (found) {
-                return {
-                  _id: found._id,
-                  name: found.name,
-                  shortName: found.shortName || found.code,
-                  code: found.code,
-                  type: found.type,
-                  standingsEnabled: found.standingsEnabled,
-                  isActive: found.isActive
-                };
-              }
-              return null;
-            })
-          );
-          teamObj.competitions = comps.filter(Boolean);
-        } else {
-          teamObj.competitions = [];
-        }
+      return teams.map((t) => {
+        const teamObj = compactTeamLogo(t);
+        teamObj.competitions = Array.isArray(t.competitions)
+          ? t.competitions.filter((c) => c && typeof c === 'object')
+          : [];
         return teamObj;
-      })
-    );
+      });
+    });
 
     res.status(200).json({
       success: true,
@@ -84,7 +116,7 @@ const getTeamById = async (req, res, next) => {
       const comps = await Promise.all(
         team.competitions.map(async (cId) => {
           if (cId && typeof cId === 'object' && cId.name) return cId;
-          const found = await League.findById(cId);
+          const found = await League.findById(cId).lean();
           return found
             ? {
                 _id: found._id,
@@ -208,6 +240,8 @@ const createTeam = async (req, res, next) => {
         console.warn('[TeamController] Standings init warning:', err.message);
       }
     }
+
+    invalidateTeamCaches();
 
     if (auditService && req.user) {
       await auditService.logActivity({
@@ -346,6 +380,8 @@ const updateTeam = async (req, res, next) => {
       }
     }
 
+    invalidateTeamCaches();
+
     if (auditService && req.user) {
       await auditService.logActivity({
         userId: req.user._id,
@@ -405,6 +441,8 @@ const assignCompetition = async (req, res, next) => {
       await tableService.recalculateTable(competition._id);
     }
 
+    invalidateTeamCaches();
+
     res.status(200).json({
       success: true,
       message: `Team "${team.name}" successfully added to "${competition.name}"`,
@@ -440,6 +478,8 @@ const removeCompetition = async (req, res, next) => {
       await Standings.deleteMany({ league: competitionId, team: id });
       await tableService.recalculateTable(competitionId);
     }
+
+    invalidateTeamCaches();
 
     res.status(200).json({
       success: true,
@@ -479,6 +519,8 @@ const deleteTeam = async (req, res, next) => {
       await tableService.recalculateTable(leagueId);
     }
 
+    invalidateTeamCaches();
+
     res.status(200).json({
       success: true,
       message: `Team "${team.name}" deleted successfully.`,
@@ -492,6 +534,7 @@ const deleteTeam = async (req, res, next) => {
 };
 
 module.exports = {
+  getTeamLogo,
   getTeams,
   getTeamById,
   createTeam,

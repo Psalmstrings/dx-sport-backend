@@ -1,8 +1,11 @@
 const Transfer = require('../models/Transfer');
+const apiCache = require('../utils/apiCache');
 
 const getTransfers = async (req, res, next) => {
   try {
-    const transfers = await Transfer.find().sort({ createdAt: -1 });
+    const transfers = await apiCache.getOrSet('transfers:list', 30000, () =>
+      Transfer.find().sort({ createdAt: -1 }).lean()
+    );
     res.status(200).json({ success: true, count: transfers.length, transfers });
   } catch (error) {
     next(error);
@@ -27,6 +30,7 @@ const createTransfer = async (req, res, next) => {
       createdBy: req.user?._id
     });
 
+    apiCache.invalidatePrefix('transfers:');
     res.status(201).json({ success: true, message: 'Transfer record created', transfer });
   } catch (error) {
     next(error);
@@ -37,6 +41,7 @@ const updateTransfer = async (req, res, next) => {
   try {
     const transfer = await Transfer.findByIdAndUpdate(req.params.id, req.body, { new: true, runValidators: true });
     if (!transfer) return res.status(404).json({ success: false, message: 'Transfer record not found' });
+    apiCache.invalidatePrefix('transfers:');
     res.status(200).json({ success: true, message: 'Transfer record updated', transfer });
   } catch (error) {
     next(error);
@@ -47,6 +52,7 @@ const deleteTransfer = async (req, res, next) => {
   try {
     const transfer = await Transfer.findByIdAndDelete(req.params.id);
     if (!transfer) return res.status(404).json({ success: false, message: 'Transfer record not found' });
+    apiCache.invalidatePrefix('transfers:');
     res.status(200).json({ success: true, message: 'Transfer record deleted successfully' });
   } catch (error) {
     next(error);

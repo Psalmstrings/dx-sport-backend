@@ -5,6 +5,7 @@
 class ApiCache {
   constructor() {
     this.store = new Map();
+    this.inflight = new Map();
   }
 
   get(key) {
@@ -24,16 +25,51 @@ class ApiCache {
     });
   }
 
+  /**
+   * Retrieve cached value or run loaderFn once (coalescing concurrent cold misses).
+   */
+  async getOrSet(key, ttlMs, loaderFn) {
+    const cached = this.get(key);
+    if (cached !== null) {
+      return cached;
+    }
+
+    if (this.inflight.has(key)) {
+      return this.inflight.get(key);
+    }
+
+    const promise = Promise.resolve()
+      .then(() => loaderFn())
+      .then((value) => {
+        if (value !== null && value !== undefined) {
+          this.set(key, value, ttlMs);
+        }
+        return value;
+      })
+      .finally(() => {
+        this.inflight.delete(key);
+      });
+
+    this.inflight.set(key, promise);
+    return promise;
+  }
+
   invalidatePrefix(prefix) {
     for (const key of this.store.keys()) {
       if (key.startsWith(prefix)) {
         this.store.delete(key);
       }
     }
+    for (const key of this.inflight.keys()) {
+      if (key.startsWith(prefix)) {
+        this.inflight.delete(key);
+      }
+    }
   }
 
   clear() {
     this.store.clear();
+    this.inflight.clear();
   }
 }
 

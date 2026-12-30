@@ -21,6 +21,9 @@ const standingsSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
+standingsSchema.index({ league: 1, position: 1 });
+standingsSchema.index({ team: 1 });
+
 const MongooseStandings = mongoose.model('Standings', standingsSchema);
 const memoryStandingsColl = memoryStore.getCollection('standings');
 

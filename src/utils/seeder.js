@@ -67,21 +67,33 @@ const seedDatabase = async () => {
         type: 'League',
         description: 'Top tier of the Nigerian football league system.',
         country: 'Nigeria',
-        season: '2025/2026',
+        season: '2026/2027',
         standingsEnabled: true,
         isActive: true
       });
-      console.log('[Seeder] NPFL League Season initialized');
+      console.log('[Seeder] NPFL League Season initialized (2026/2027)');
     } else {
-      npflLeague.name = 'Nigeria Premier Football League';
-      npflLeague.shortName = 'NPFL';
-      npflLeague.code = 'NPFL';
-      npflLeague.type = 'League';
-      npflLeague.country = 'Nigeria';
-      npflLeague.standingsEnabled = true;
-      npflLeague.isActive = true;
-      await npflLeague.save();
-      console.log('[Seeder] Verified & updated NPFL competition flags');
+      const needsNpflSave =
+        npflLeague.name !== 'Nigeria Premier Football League' ||
+        npflLeague.shortName !== 'NPFL' ||
+        npflLeague.code !== 'NPFL' ||
+        npflLeague.type !== 'League' ||
+        npflLeague.country !== 'Nigeria' ||
+        npflLeague.season !== '2026/2027' ||
+        npflLeague.standingsEnabled !== true ||
+        npflLeague.isActive !== true;
+      if (needsNpflSave) {
+        npflLeague.name = 'Nigeria Premier Football League';
+        npflLeague.shortName = 'NPFL';
+        npflLeague.code = 'NPFL';
+        npflLeague.type = 'League';
+        npflLeague.country = 'Nigeria';
+        npflLeague.season = '2026/2027';
+        npflLeague.standingsEnabled = true;
+        npflLeague.isActive = true;
+        await npflLeague.save();
+        console.log('[Seeder] Verified & updated NPFL competition flags (2026/2027)');
+      }
     }
 
     // 5. Verify English Premier League (EPL) record if present
@@ -94,56 +106,74 @@ const seedDatabase = async () => {
     });
 
     if (eplLeague && eplLeague._id.toString() !== npflLeague._id.toString()) {
-      eplLeague.name = 'English Premier League';
-      eplLeague.shortName = 'EPL';
-      eplLeague.code = 'EPL';
-      eplLeague.country = 'England';
-      eplLeague.type = 'League';
-      eplLeague.standingsEnabled = false;
-      await eplLeague.save();
-      console.log('[Seeder] Verified English Premier League (EPL) competition record');
+      const needsEplSave =
+        eplLeague.name !== 'English Premier League' ||
+        eplLeague.shortName !== 'EPL' ||
+        eplLeague.code !== 'EPL' ||
+        eplLeague.country !== 'England' ||
+        eplLeague.type !== 'League' ||
+        eplLeague.standingsEnabled !== false;
+      if (needsEplSave) {
+        eplLeague.name = 'English Premier League';
+        eplLeague.shortName = 'EPL';
+        eplLeague.code = 'EPL';
+        eplLeague.country = 'England';
+        eplLeague.type = 'League';
+        eplLeague.standingsEnabled = false;
+        await eplLeague.save();
+        console.log('[Seeder] Verified English Premier League (EPL) competition record');
+      }
 
       // Safe Migration: Move any matches involving NPFL clubs from EPL to NPFL
-      const npflTeams = await Team.find({ competitions: npflLeague._id });
-      const npflTeamIds = new Set(npflTeams.map((t) => t._id.toString()));
+      const eplMatchCount = await Match.countDocuments({ league: eplLeague._id });
+      if (eplMatchCount > 0) {
+        const [npflTeams, misassignedMatches] = await Promise.all([
+          Team.find({ competitions: npflLeague._id }).select('_id').lean(),
+          Match.find({ league: eplLeague._id })
+        ]);
+        const npflTeamIds = new Set(npflTeams.map((t) => t._id.toString()));
 
-      const misassignedMatches = await Match.find({ league: eplLeague._id });
-      let migratedCount = 0;
-      for (const m of misassignedMatches) {
-        const homeId = (m.homeTeam?._id || m.homeTeam || '').toString();
-        const awayId = (m.awayTeam?._id || m.awayTeam || '').toString();
-        if (npflTeamIds.has(homeId) || npflTeamIds.has(awayId)) {
-          m.league = npflLeague._id;
-          await m.save();
-          migratedCount++;
+        let migratedCount = 0;
+        for (const m of misassignedMatches) {
+          const homeId = (m.homeTeam?._id || m.homeTeam || '').toString();
+          const awayId = (m.awayTeam?._id || m.awayTeam || '').toString();
+          if (npflTeamIds.has(homeId) || npflTeamIds.has(awayId)) {
+            m.league = npflLeague._id;
+            await m.save();
+            migratedCount++;
+          }
+        }
+        if (migratedCount > 0) {
+          console.log(`[Seeder] Migrated ${migratedCount} misassigned Nigerian matches from EPL to NPFL`);
         }
       }
-      if (migratedCount > 0) {
-        console.log(`[Seeder] Migrated ${migratedCount} misassigned Nigerian matches from EPL to NPFL`);
-      }
 
-      // Purge orphaned standings for EPL
-      await Standings.deleteMany({ league: eplLeague._id });
+      // Purge orphaned standings for EPL if any
+      const eplStandingsCount = await Standings.countDocuments({ league: eplLeague._id });
+      if (eplStandingsCount > 0) {
+        await Standings.deleteMany({ league: eplLeague._id });
+      }
     }
 
     // 6. Migrate any existing teams without competitions array to NPFL
-    const existingTeams = await Team.find({});
-    for (const team of existingTeams) {
-      if (!Array.isArray(team.competitions) || team.competitions.length === 0) {
-        team.competitions = [npflLeague._id];
-        if (team.isActive === undefined) team.isActive = true;
-        await team.save();
-        console.log(`[Seeder] Associated existing team "${team.name}" with NPFL`);
-      }
+    const unlinkedTeams = await Team.find({
+      $or: [{ competitions: { $exists: false } }, { competitions: { $size: 0 } }]
+    });
+    for (const team of unlinkedTeams) {
+      team.competitions = [npflLeague._id];
+      if (team.isActive === undefined) team.isActive = true;
+      await team.save();
+      console.log(`[Seeder] Associated existing team "${team.name}" with NPFL`);
     }
 
-    // 7. Recalculate NPFL standings if teams exist
-    if (existingTeams.length > 0) {
+    // 7. Ensure NPFL standings exist if teams are registered
+    const [npflTeamCount, existingStandingsCount] = await Promise.all([
+      Team.countDocuments({ competitions: npflLeague._id, isActive: { $ne: false } }),
+      Standings.countDocuments({ league: npflLeague._id })
+    ]);
+    if (npflTeamCount > 0 && existingStandingsCount === 0) {
       await tableService.recalculateTable(npflLeague._id);
     }
-
-    // 8. Seed baseline visitor analytics data if empty
-    await analyticsService.seedRealisticData(false);
 
     console.log('[Seeder] System ready. Multi-competition & NPFL isolation verified.');
   } catch (error) {

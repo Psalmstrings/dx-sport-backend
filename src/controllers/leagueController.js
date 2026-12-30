@@ -1,13 +1,21 @@
 const League = require('../models/League');
 const Team = require('../models/Team');
 const Match = require('../models/Match');
+const { getIsInMemory } = require('../config/db');
 const tableService = require('../services/tableService');
 const auditService = require('../services/auditService');
 const apiCache = require('../utils/apiCache');
+const { compactPopulatedMatch } = require('../utils/responseHelpers');
+
+const resolveMatchStatus = Match.resolveMatchStatus || Match.normalizeStatus;
 
 const invalidateLeagueCaches = () => {
   apiCache.invalidatePrefix('npfl:');
   apiCache.invalidatePrefix('matches:');
+  apiCache.invalidatePrefix('leagues:');
+  apiCache.invalidatePrefix('teams:');
+  apiCache.invalidatePrefix('table:');
+  apiCache.invalidatePrefix('meta:');
 };
 
 // @desc    Get comprehensive NPFL hub data (overview, standings, live, upcoming, completed matches)
@@ -16,100 +24,101 @@ const invalidateLeagueCaches = () => {
 const getNpflHub = async (req, res, next) => {
   try {
     const cacheKey = 'npfl:hub';
-    const cached = apiCache.get(cacheKey);
-    if (cached) {
-      res.set('Cache-Control', 'no-store, no-cache, must-revalidate');
-      return res.status(200).json(cached);
-    }
+    const payload = await apiCache.getOrSet(cacheKey, 15000, async () => {
+      const npflLeague = await tableService.getNpflLeague();
+      if (!npflLeague) {
+        return null;
+      }
 
-    const npflLeague = await tableService.getNpflLeague();
-    if (!npflLeague) {
+      const [teamsCount, rawStandings, rawMatches] = await Promise.all([
+        Team.countDocuments({ competitions: npflLeague._id, isActive: { $ne: false } }),
+        tableService.getStandings(npflLeague._id),
+        Match.find({ league: npflLeague._id })
+          .populate('homeTeam', 'name shortName code logo stadium city country')
+          .populate('awayTeam', 'name shortName code logo stadium city country')
+          .populate('league', 'name shortName season code type logo standingsEnabled isActive')
+          .sort({ matchDate: 1 })
+          .lean()
+      ]);
+
+      let standings = rawStandings;
+      if (standings.length === 0 && teamsCount > 0) {
+        standings = await tableService.recalculateTable(npflLeague._id);
+      }
+
+      const live = [];
+      const upcoming = [];
+      const completed = [];
+      const other = [];
+      const matchweekSet = new Set();
+      const dateSet = new Set();
+      const seen = new Set();
+
+      for (const raw of rawMatches) {
+        const id = (raw._id || '').toString();
+        if (id && seen.has(id)) continue;
+        if (id) seen.add(id);
+
+        if (raw.matchweek !== null && raw.matchweek !== undefined && raw.matchweek !== '') {
+          matchweekSet.add(Number(raw.matchweek));
+        }
+        if (raw.matchDate) {
+          const d = new Date(raw.matchDate);
+          if (!Number.isNaN(d.getTime())) {
+            dateSet.add(d.toISOString().slice(0, 10));
+          }
+        }
+
+        const norm = resolveMatchStatus(raw);
+        const m = compactPopulatedMatch(raw, resolveMatchStatus);
+
+        if (norm === 'LIVE') {
+          live.push(m);
+        } else if (norm === 'UPCOMING') {
+          upcoming.push(m);
+        } else if (norm === 'FINISHED') {
+          completed.push(m);
+        } else {
+          other.push(m);
+        }
+      }
+
+      live.sort((a, b) => (Number(b.currentMinute) || 0) - (Number(a.currentMinute) || 0));
+      upcoming.sort((a, b) => new Date(a.matchDate).getTime() - new Date(b.matchDate).getTime());
+      completed.sort((a, b) => new Date(b.matchDate).getTime() - new Date(a.matchDate).getTime());
+
+      const leagueObj = typeof npflLeague.toObject === 'function' ? npflLeague.toObject() : { ...npflLeague };
+
+      return {
+        success: true,
+        league: {
+          ...leagueObj,
+          teamsCount,
+          matchesCount: live.length + upcoming.length + completed.length + other.length
+        },
+        standings,
+        matches: {
+          live,
+          upcoming,
+          completed,
+          other,
+          all: [...live, ...upcoming, ...completed, ...other]
+        },
+        filters: {
+          matchweeks: Array.from(matchweekSet).sort((a, b) => a - b),
+          dates: Array.from(dateSet).sort()
+        },
+        updatedAt: new Date().toISOString()
+      };
+    });
+
+    if (!payload) {
       return res.status(404).json({
         success: false,
         message: 'NPFL competition not found'
       });
     }
 
-    const [teamsCount, rawStandings, rawMatches] = await Promise.all([
-      Team.countDocuments({ competitions: npflLeague._id, isActive: { $ne: false } }),
-      tableService.getStandings(npflLeague._id),
-      Match.find({ league: npflLeague._id })
-        .populate('homeTeam', 'name shortName code logo stadium city country')
-        .populate('awayTeam', 'name shortName code logo stadium city country')
-        .populate('league', 'name shortName season code type logo standingsEnabled isActive')
-        .sort({ matchDate: 1 })
-    ]);
-
-    let standings = rawStandings;
-    if (standings.length === 0 && teamsCount > 0) {
-      standings = await tableService.recalculateTable(npflLeague._id);
-    }
-
-    const normalizeStatus = Match.normalizeStatus;
-    const live = [];
-    const upcoming = [];
-    const completed = [];
-    const other = [];
-    const matchweekSet = new Set();
-    const dateSet = new Set();
-    const seen = new Set();
-
-    for (const m of rawMatches) {
-      const id = (m._id || '').toString();
-      if (id && seen.has(id)) continue;
-      if (id) seen.add(id);
-
-      if (m.matchweek !== null && m.matchweek !== undefined && m.matchweek !== '') {
-        matchweekSet.add(Number(m.matchweek));
-      }
-      if (m.matchDate) {
-        const d = new Date(m.matchDate);
-        if (!Number.isNaN(d.getTime())) {
-          dateSet.add(d.toISOString().slice(0, 10));
-        }
-      }
-
-      const norm = normalizeStatus(m.status);
-      if (norm === 'LIVE') {
-        live.push(m);
-      } else if (norm === 'UPCOMING') {
-        upcoming.push(m);
-      } else if (norm === 'FINISHED') {
-        completed.push(m);
-      } else {
-        other.push(m);
-      }
-    }
-
-    live.sort((a, b) => (Number(b.currentMinute) || 0) - (Number(a.currentMinute) || 0));
-    upcoming.sort((a, b) => new Date(a.matchDate).getTime() - new Date(b.matchDate).getTime());
-    completed.sort((a, b) => new Date(b.matchDate).getTime() - new Date(a.matchDate).getTime());
-
-    const leagueObj = typeof npflLeague.toObject === 'function' ? npflLeague.toObject() : { ...npflLeague };
-
-    const payload = {
-      success: true,
-      league: {
-        ...leagueObj,
-        teamsCount,
-        matchesCount: live.length + upcoming.length + completed.length + other.length
-      },
-      standings,
-      matches: {
-        live,
-        upcoming,
-        completed,
-        other,
-        all: [...live, ...upcoming, ...completed, ...other]
-      },
-      filters: {
-        matchweeks: Array.from(matchweekSet).sort((a, b) => a - b),
-        dates: Array.from(dateSet).sort()
-      },
-      updatedAt: new Date().toISOString()
-    };
-
-    apiCache.set(cacheKey, payload, 12000);
     res.set('Cache-Control', 'no-store, no-cache, must-revalidate');
     res.status(200).json(payload);
   } catch (error) {
@@ -123,45 +132,69 @@ const getNpflHub = async (req, res, next) => {
 const getLeagues = async (req, res, next) => {
   try {
     const { activeOnly, type, search } = req.query;
+    const cacheKey = `leagues:list:${activeOnly || ''}:${type || ''}:${search || ''}`;
 
-    const query = {};
-    if (activeOnly === 'true') {
-      query.isActive = true;
-    }
-    if (type) {
-      query.type = type;
-    }
-    if (search) {
-      const regex = new RegExp(search.trim(), 'i');
-      query.$or = [{ name: regex }, { shortName: regex }, { code: regex }];
-    }
+    const augmentedLeagues = await apiCache.getOrSet(cacheKey, 30000, async () => {
+      const query = {};
+      if (activeOnly === 'true') {
+        query.isActive = true;
+      }
+      if (type) {
+        query.type = type;
+      }
+      if (search) {
+        const regex = new RegExp(search.trim(), 'i');
+        query.$or = [{ name: regex }, { shortName: regex }, { code: regex }];
+      }
 
-    const leagues = await League.find(query).sort({ createdAt: -1 });
+      const leagues = await League.find(query).sort({ createdAt: -1 }).lean();
 
-    // Augment with counts of teams and matches
-    const augmentedLeagues = await Promise.all(
-      leagues.map(async (league) => {
-        const [teamsCount, matchesCount] = await Promise.all([
-          Team.countDocuments({ competitions: league._id }),
-          Match.countDocuments({ league: league._id })
+      let result;
+      if (!getIsInMemory() && leagues.length > 0 && typeof Team.aggregate === 'function' && typeof Match.aggregate === 'function') {
+        const leagueIds = leagues.map((l) => l._id);
+        const [teamCounts, matchCounts] = await Promise.all([
+          Team.aggregate([
+            { $match: { competitions: { $in: leagueIds } } },
+            { $unwind: '$competitions' },
+            { $match: { competitions: { $in: leagueIds } } },
+            { $group: { _id: '$competitions', count: { $sum: 1 } } }
+          ]),
+          Match.aggregate([
+            { $match: { league: { $in: leagueIds } } },
+            { $group: { _id: '$league', count: { $sum: 1 } } }
+          ])
         ]);
 
-        const leagueObj = typeof league.toObject === 'function' ? league.toObject() : league;
+        const teamMap = new Map(teamCounts.map((tc) => [String(tc._id), tc.count]));
+        const matchMap = new Map(matchCounts.map((mc) => [String(mc._id), mc.count]));
 
-        return {
-          ...leagueObj,
-          teamsCount,
-          matchesCount
-        };
-      })
-    );
+        result = leagues.map((league) => ({
+          ...league,
+          teamsCount: teamMap.get(String(league._id)) || 0,
+          matchesCount: matchMap.get(String(league._id)) || 0
+        }));
+      } else {
+        result = await Promise.all(
+          leagues.map(async (league) => {
+            const [teamsCount, matchesCount] = await Promise.all([
+              Team.countDocuments({ competitions: league._id }),
+              Match.countDocuments({ league: league._id })
+            ]);
+            const leagueObj = typeof league.toObject === 'function' ? league.toObject() : league;
+            return { ...leagueObj, teamsCount, matchesCount };
+          })
+        );
+      }
 
-    augmentedLeagues.sort((a, b) => {
-      const aIsNpfl = a.code === 'NPFL' || a.shortName === 'NPFL' || (a.name && /nigeria premier/i.test(a.name));
-      const bIsNpfl = b.code === 'NPFL' || b.shortName === 'NPFL' || (b.name && /nigeria premier/i.test(b.name));
-      if (aIsNpfl && !bIsNpfl) return -1;
-      if (!aIsNpfl && bIsNpfl) return 1;
-      return 0;
+      result.sort((a, b) => {
+        const aIsNpfl = a.code === 'NPFL' || a.shortName === 'NPFL' || (a.name && /nigeria premier/i.test(a.name));
+        const bIsNpfl = b.code === 'NPFL' || b.shortName === 'NPFL' || (b.name && /nigeria premier/i.test(b.name));
+        if (aIsNpfl && !bIsNpfl) return -1;
+        if (!aIsNpfl && bIsNpfl) return 1;
+        return 0;
+      });
+
+      return result;
     });
 
     res.status(200).json({
@@ -180,29 +213,33 @@ const getLeagues = async (req, res, next) => {
 const getLeagueById = async (req, res, next) => {
   try {
     const { id } = req.params;
-    const league = await League.findById(id);
+    const leagueData = await apiCache.getOrSet(`leagues:id:${id}`, 30000, async () => {
+      const league = await League.findById(id).lean();
+      if (!league) return null;
 
-    if (!league) {
+      const [teamsCount, matchesCount] = await Promise.all([
+        Team.countDocuments({ competitions: league._id }),
+        Match.countDocuments({ league: league._id })
+      ]);
+
+      const leagueObj = typeof league.toObject === 'function' ? league.toObject() : league;
+      return {
+        ...leagueObj,
+        teamsCount,
+        matchesCount
+      };
+    });
+
+    if (!leagueData) {
       return res.status(404).json({
         success: false,
         message: 'Competition not found'
       });
     }
 
-    const [teamsCount, matchesCount] = await Promise.all([
-      Team.countDocuments({ competitions: league._id }),
-      Match.countDocuments({ league: league._id })
-    ]);
-
-    const leagueObj = typeof league.toObject === 'function' ? league.toObject() : league;
-
     res.status(200).json({
       success: true,
-      league: {
-        ...leagueObj,
-        teamsCount,
-        matchesCount
-      }
+      league: leagueData
     });
   } catch (error) {
     next(error);

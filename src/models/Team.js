@@ -17,6 +17,7 @@ const teamSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
+teamSchema.index({ competitions: 1, isActive: 1, name: 1 });
 
 const MongooseTeam = mongoose.model('Team', teamSchema);
 const memoryTeamColl = memoryStore.getCollection('teams');

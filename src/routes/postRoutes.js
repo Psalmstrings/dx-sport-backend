@@ -3,6 +3,7 @@ const router = express.Router();
 const {
   getPosts,
   getPostBySlug,
+  incrementPostView,
   createPost,
   updatePost,
   deletePost
@@ -11,6 +12,7 @@ const { protect } = require('../middlewares/authMiddleware');
 const { authorize } = require('../middlewares/roleMiddleware');
 
 router.get('/', getPosts);
+router.post('/:slug/view', incrementPostView);
 router.get('/:slug', getPostBySlug);
 
 // Restricted endpoints (Editor & Admin)

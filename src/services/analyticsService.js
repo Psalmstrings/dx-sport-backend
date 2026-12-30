@@ -43,20 +43,6 @@ class AnalyticsService {
         timestamp: new Date()
       });
 
-      // If the visited path is a news article (/news/:slug), increment post views
-      const newsMatch = cleanPath.match(/^\/news\/([a-zA-Z0-9_-]+)/);
-      if (newsMatch && newsMatch[1]) {
-        const slug = newsMatch[1];
-        try {
-          await Post.findOneAndUpdate(
-            { slug },
-            { $inc: { views: 1 } }
-          );
-        } catch (e) {
-          // Non-critical, ignore post view increment error
-        }
-      }
-
       return visit;
     } catch (err) {
       console.error('[AnalyticsService] Error recording visit:', err.message);
@@ -108,16 +94,6 @@ class AnalyticsService {
     } catch (e) {
       console.error('[AnalyticsService] Error fetching logs:', e.message);
       logs = [];
-    }
-
-    // If total count is zero and period is requested, automatically seed baseline data
-    if (logs.length === 0) {
-      const totalCount = await VisitorLog.countDocuments();
-      if (totalCount === 0) {
-        await this.seedRealisticData(false);
-        logs = await VisitorLog.find({ timestamp: { $gte: prevStart } });
-        if (!Array.isArray(logs)) logs = [];
-      }
     }
 
     // Separate current period and previous period

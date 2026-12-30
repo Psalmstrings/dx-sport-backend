@@ -39,6 +39,11 @@ function generateSitemapXml({ posts = [], matches = [] } = {}, req = null) {
   const staticRoutes = [
     { path: '/', changefreq: 'hourly', priority: '1.0', lastmod: nowIso },
     { path: '/npfl', changefreq: 'hourly', priority: '0.95', lastmod: nowIso },
+    { path: '/npfl/news', changefreq: 'hourly', priority: '0.9', lastmod: nowIso },
+    { path: '/npfl/fixtures', changefreq: 'hourly', priority: '0.9', lastmod: nowIso },
+    { path: '/npfl/matches', changefreq: 'hourly', priority: '0.9', lastmod: nowIso },
+    { path: '/npfl/table', changefreq: 'hourly', priority: '0.9', lastmod: nowIso },
+    { path: '/npfl/clubs', changefreq: 'daily', priority: '0.85', lastmod: nowIso },
     { path: '/news', changefreq: 'hourly', priority: '0.9', lastmod: nowIso },
     { path: '/fixtures', changefreq: 'hourly', priority: '0.9', lastmod: nowIso },
     { path: '/table', changefreq: 'hourly', priority: '0.9', lastmod: nowIso },
