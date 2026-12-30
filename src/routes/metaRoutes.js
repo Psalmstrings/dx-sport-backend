@@ -24,6 +24,13 @@ const {
 } = require('../utils/sitemapGenerator');
 const apiCache = require('../utils/apiCache');
 const tableService = require('../services/tableService');
+const { getPostImage } = require('../controllers/postController');
+
+/**
+ * GET /og/post/:slug
+ * Public image endpoint for OG/Twitter crawlers when post coverImage is base64/relative.
+ */
+router.get('/og/post/:slug', getPostImage);
 
 /**
  * GET /robots.txt
@@ -156,37 +163,51 @@ router.get('/news', async (req, res) => {
 router.get('/news/:slug', async (req, res) => {
   const { slug } = req.params;
   try {
-    const cleanSlug = (slug || '').trim();
-    const queryConditions = [
-      { slug: new RegExp(`^${cleanSlug.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') }
-    ];
-    if (mongoose.isValidObjectId(cleanSlug)) {
-      queryConditions.push({ _id: cleanSlug });
-    }
-
-    let post = await Post.findOne({
-      $or: queryConditions,
-      status: 'published'
-    }).populate('author', 'name email').lean();
-
-    // Fallback if status field is omitted or varied in database
-    if (!post) {
-      post = await Post.findOne({
-        $or: queryConditions
+    const cleanSlug = decodeURIComponent(slug || '').trim();
+    const hostKey = req.get('x-forwarded-host') || req.get('host') || 'default';
+    const result = await apiCache.getOrSet(`meta:news:${cleanSlug.toLowerCase()}:${hostKey}`, 60000, async () => {
+      let post = await Post.findOne({
+        slug: cleanSlug.toLowerCase(),
+        status: 'published'
       }).populate('author', 'name email').lean();
+
+      if (!post) {
+        const queryConditions = [
+          { slug: new RegExp(`^${cleanSlug.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') }
+        ];
+        if (mongoose.isValidObjectId(cleanSlug)) {
+          queryConditions.push({ _id: cleanSlug });
+        }
+
+        post = await Post.findOne({
+          $or: queryConditions,
+          status: 'published'
+        }).populate('author', 'name email').lean();
+
+        // Fallback if status field is omitted or varied in database
+        if (!post) {
+          post = await Post.findOne({
+            $or: queryConditions
+          }).populate('author', 'name email').lean();
+        }
+      }
+
+      if (!post) {
+        return { found: false, html: generateMetaHtml(null, cleanSlug, req) };
+      }
+
+      return { found: true, html: generateMetaHtml(post, cleanSlug, req) };
+    });
+
+    if (!result.found) {
+      return res.status(404).set('Content-Type', 'text/html; charset=utf-8').send(result.html);
     }
 
-    if (!post) {
-      const html = generateMetaHtml(null, cleanSlug, req);
-      return res.status(404).set('Content-Type', 'text/html; charset=utf-8').send(html);
-    }
-
-    const html = generateMetaHtml(post, cleanSlug, req);
     res
       .status(200)
       .set('Content-Type', 'text/html; charset=utf-8')
       .set('Cache-Control', 'public, max-age=300, stale-while-revalidate=600')
-      .send(html);
+      .send(result.html);
   } catch (err) {
     console.error('[MetaRoute] Error generating meta for news slug:', slug, err.message);
     const html = generateMetaHtml(null, slug, req);
@@ -287,15 +308,28 @@ router.get(/^\/npfl(\/.*)?$/i, async (req, res) => {
     const npflNewsMatch = subPath.match(/^\/npfl\/news\/([^/]+)\/?$/i);
     if (npflNewsMatch && npflNewsMatch[1]) {
       const cleanSlug = decodeURIComponent(npflNewsMatch[1]).trim();
-      const escaped = cleanSlug.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const queryConditions = [{ slug: new RegExp(`^${escaped}$`, 'i') }];
-      if (mongoose.isValidObjectId(cleanSlug)) {
-        queryConditions.push({ _id: cleanSlug });
-      }
-      const post = await Post.findOne({ $or: queryConditions }).populate('author', 'name email').lean();
-      if (post) {
-        const html = generateMetaHtml(post, cleanSlug, req);
-        return res.status(200).set('Content-Type', 'text/html; charset=utf-8').send(html);
+      const hostKey = req.get('x-forwarded-host') || req.get('host') || 'default';
+      const articleHtml = await apiCache.getOrSet(`meta:npfl-news:${cleanSlug.toLowerCase()}:${hostKey}`, 60000, async () => {
+        let post = await Post.findOne({ slug: cleanSlug.toLowerCase() }).populate('author', 'name email').lean();
+        if (!post) {
+          const escaped = cleanSlug.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          const queryConditions = [{ slug: new RegExp(`^${escaped}$`, 'i') }];
+          if (mongoose.isValidObjectId(cleanSlug)) {
+            queryConditions.push({ _id: cleanSlug });
+          }
+          post = await Post.findOne({ $or: queryConditions }).populate('author', 'name email').lean();
+        }
+        if (!post) return null;
+        return generateMetaHtml(post, cleanSlug, req, {
+          canonicalPath: `/npfl/news/${encodeURIComponent(post.slug)}`
+        });
+      });
+      if (articleHtml) {
+        return res
+          .status(200)
+          .set('Content-Type', 'text/html; charset=utf-8')
+          .set('Cache-Control', 'public, max-age=180, stale-while-revalidate=300')
+          .send(articleHtml);
       }
     }
 

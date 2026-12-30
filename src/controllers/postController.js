@@ -30,7 +30,7 @@ const SITE_URL = process.env.SITE_URL || 'https://dxsportz.com';
  */
 const toAbsoluteUrl = (url) => {
   if (!url || typeof url !== 'string') return '';
-  if (url.startsWith('data:')) return ''; // base64 — not publicly accessible
+  if (url.startsWith('data:')) return '';
   if (url.startsWith('http://') || url.startsWith('https://')) return url;
   if (url.startsWith('/')) return `${SITE_URL}${url}`;
   return `${SITE_URL}/${url}`;
@@ -40,7 +40,11 @@ const formatPostDoc = (doc) => {
   if (!doc) return doc;
   const p = doc.toObject ? doc.toObject() : { ...doc };
   const rawImage = p.coverImage || p.image || '';
-  p.image = toAbsoluteUrl(rawImage);
+  if (rawImage.startsWith('data:image/') && (p.slug || p._id)) {
+    p.image = `/api/v1/posts/${encodeURIComponent(p.slug || String(p._id))}/image`;
+  } else {
+    p.image = toAbsoluteUrl(rawImage);
+  }
   p.coverImage = p.image;
   p.views = Number(p.views ?? 0);
   return p;
@@ -132,16 +136,22 @@ const getPostBySlug = async (req, res, next) => {
   try {
     const cleanSlug = (req.params.slug || '').trim();
     const post = await apiCache.getOrSet(`posts:slug:${cleanSlug.toLowerCase()}`, 30000, async () => {
-      const lookupConditions = [
-        { slug: new RegExp(`^${escapeRegex(cleanSlug)}$`, 'i') }
-      ];
-      if (mongoose.isValidObjectId(cleanSlug)) {
-        lookupConditions.push({ _id: cleanSlug });
-      }
-
-      const rawPost = await Post.findOne({ $or: lookupConditions })
+      let rawPost = await Post.findOne({ slug: cleanSlug.toLowerCase() })
         .populate('author', 'name email avatar')
         .lean();
+
+      if (!rawPost) {
+        const lookupConditions = [
+          { slug: new RegExp(`^${escapeRegex(cleanSlug)}$`, 'i') }
+        ];
+        if (mongoose.isValidObjectId(cleanSlug)) {
+          lookupConditions.push({ _id: cleanSlug });
+        }
+
+        rawPost = await Post.findOne({ $or: lookupConditions })
+          .populate('author', 'name email avatar')
+          .lean();
+      }
 
       return rawPost ? formatPostDoc(rawPost) : null;
     });
@@ -157,6 +167,64 @@ const getPostBySlug = async (req, res, next) => {
       success: true,
       post
     });
+  } catch (error) {
+    next(error);
+  }
+};
+
+// @desc    Serve article cover image (decodes data URI images or redirects remote/upload URLs)
+// @route   GET /api/v1/posts/:slug/image
+// @route   GET /og/post/:slug
+// @access  Public
+const getPostImage = async (req, res, next) => {
+  try {
+    const cleanSlug = decodeURIComponent(req.params.slug || '').trim();
+    if (!cleanSlug) {
+      return res.redirect(302, '/og-default.png');
+    }
+
+    const cached = await apiCache.getOrSet(`posts:img:${cleanSlug.toLowerCase()}`, 3600000, async () => {
+      const lookupConditions = [
+        { slug: new RegExp(`^${escapeRegex(cleanSlug)}$`, 'i') }
+      ];
+      if (mongoose.isValidObjectId(cleanSlug)) {
+        lookupConditions.push({ _id: cleanSlug });
+      }
+
+      const rawPost = await Post.findOne({ $or: lookupConditions })
+        .select('coverImage image slug')
+        .lean();
+
+      const raw = String(rawPost?.coverImage || rawPost?.image || '').trim();
+      if (!raw) return { redirect: '/og-default.png' };
+
+      const dataMatch = raw.match(/^data:(image\/[a-zA-Z0-9+.-]+);base64,(.+)$/s);
+      if (dataMatch) {
+        return {
+          mime: dataMatch[1],
+          buf: Buffer.from(dataMatch[2], 'base64')
+        };
+      }
+
+      if (raw.startsWith('http://')) {
+        return { redirect: `https://${raw.slice(7)}` };
+      }
+      if (raw.startsWith('https://')) {
+        return { redirect: raw };
+      }
+      return { redirect: raw.startsWith('/') ? raw : `/${raw}` };
+    });
+
+    res.set('Access-Control-Allow-Origin', '*');
+    res.set('Cross-Origin-Resource-Policy', 'cross-origin');
+
+    if (!cached || cached.redirect) {
+      return res.redirect(302, cached?.redirect || '/og-default.png');
+    }
+
+    res.set('Content-Type', cached.mime);
+    res.set('Cache-Control', 'public, max-age=86400, stale-while-revalidate=604800');
+    return res.status(200).send(cached.buf);
   } catch (error) {
     next(error);
   }
@@ -387,6 +455,7 @@ const deletePost = async (req, res, next) => {
 module.exports = {
   getPosts,
   getPostBySlug,
+  getPostImage,
   incrementPostView,
   createPost,
   updatePost,

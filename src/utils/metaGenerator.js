@@ -56,10 +56,13 @@ function getAssetTags() {
 }
 
 /**
- * Determine MIME type from image URL extension.
+ * Determine MIME type from image URL extension or Cloudinary format transform.
  */
 function getMimeType(url) {
   if (!url) return DEFAULT_OG_IMAGE_TYPE;
+  if (/\/f_jpg\b/i.test(url) || /[?&]fm=jpe?g\b/i.test(url)) return 'image/jpeg';
+  if (/\/f_png\b/i.test(url) || /[?&]fm=png\b/i.test(url)) return 'image/png';
+  if (/\/f_webp\b/i.test(url) || /[?&]fm=webp\b/i.test(url)) return 'image/webp';
   const ext = url.split('?')[0].split('.').pop().toLowerCase();
   const map = {
     jpg: 'image/jpeg',
@@ -71,6 +74,62 @@ function getMimeType(url) {
     svg: 'image/svg+xml'
   };
   return map[ext] || 'image/jpeg';
+}
+
+/**
+ * Strip HTML tags/scripts, decode HTML entities, collapse whitespace, and truncate cleanly.
+ */
+function toPlainText(html, maxLen = 220) {
+  if (!html || typeof html !== 'string') return '';
+  let text = html
+    .replace(/<style[^>]*>[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<script[^>]*>[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<\/(p|div|li|br|h[1-6]|blockquote)>/gi, ' ')
+    .replace(/<br\s*\/?>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&rsquo;|&lsquo;/gi, "'")
+    .replace(/&rdquo;|&ldquo;/gi, '"')
+    .replace(/&mdash;/gi, '—')
+    .replace(/&ndash;/gi, '–')
+    .replace(/&hellip;/gi, '...')
+    .replace(/&#(\d+);/g, (_, code) => String.fromCharCode(Number(code) || 32))
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16) || 32))
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!maxLen || text.length <= maxLen) return text;
+  const sliced = text.slice(0, maxLen).trim();
+  const lastSpace = sliced.lastIndexOf(' ');
+  const cut = lastSpace > Math.floor(maxLen * 0.6) ? sliced.slice(0, lastSpace) : sliced;
+  return `${cut.replace(/[.,;:!?-]+$/, '')}...`;
+}
+
+/**
+ * Build a rich preview description for news cards from summary and body content.
+ */
+function buildArticlePreviewText(post, maxLen = 220) {
+  if (!post) return '';
+  const summaryText = toPlainText(post.summary || '', 300);
+  const contentText = toPlainText(post.content || '', 600);
+
+  let combined = '';
+  if (summaryText.length >= 110) {
+    combined = summaryText;
+  } else if (summaryText && contentText) {
+    combined = contentText.toLowerCase().startsWith(summaryText.toLowerCase())
+      ? contentText
+      : `${summaryText} — ${contentText}`;
+  } else {
+    combined = summaryText || contentText || post.title || '';
+  }
+
+  return toPlainText(combined, maxLen);
 }
 
 /**
@@ -98,6 +157,41 @@ function toAbsoluteImageUrl(url, baseUrl = DEFAULT_SITE_URL) {
 }
 
 /**
+ * Resolve an article's cover image into an absolute crawlable HTTPS URL, MIME type,
+ * and whether its dimensions are guaranteed 1200x630.
+ */
+function resolvePostOgImage(post, baseUrl = DEFAULT_SITE_URL) {
+  const raw = String(post?.coverImage || post?.image || '').trim();
+  if (!raw) {
+    return { url: DEFAULT_OG_IMAGE, mimeType: DEFAULT_OG_IMAGE_TYPE, is1200x630: true };
+  }
+
+  const dataMatch = raw.match(/^data:(image\/[a-zA-Z0-9+.-]+);base64,/i);
+  if (dataMatch) {
+    const slugOrId = post?.slug || (post?._id ? String(post._id) : '');
+    if (slugOrId) {
+      return {
+        url: `${baseUrl}/og/post/${encodeURIComponent(slugOrId)}`,
+        mimeType: dataMatch[1],
+        is1200x630: false
+      };
+    }
+    return { url: DEFAULT_OG_IMAGE, mimeType: DEFAULT_OG_IMAGE_TYPE, is1200x630: true };
+  }
+
+  const absUrl = toAbsoluteImageUrl(raw, baseUrl);
+  const is1200x630 =
+    absUrl === DEFAULT_OG_IMAGE ||
+    (/res\.cloudinary\.com/.test(absUrl) && /w_1200/.test(absUrl) && /h_630/.test(absUrl));
+
+  return {
+    url: absUrl,
+    mimeType: getMimeType(absUrl),
+    is1200x630
+  };
+}
+
+/**
  * Safely escape a string for use inside an HTML attribute or text node.
  */
 function escapeHtml(str) {
@@ -105,6 +199,7 @@ function escapeHtml(str) {
   return String(str)
     .replace(/&/g, '&amp;')
     .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;');
 }
@@ -197,6 +292,7 @@ function renderHtmlShell({
   ogType = 'website',
   ogImage,
   ogImageType = 'image/png',
+  ogImageIs1200x630 = true,
   author = SITE_NAME,
   jsonLd = null,
   initialRoute = null,
@@ -217,6 +313,11 @@ function renderHtmlShell({
     window.__DX_INITIAL_SLUG__ = ${initialRoute.slug ? JSON.stringify(initialRoute.slug) : 'null'};
   </script>`
     : `  <script>window.__DX_INITIAL_ROUTE__ = null; window.__DX_INITIAL_SLUG__ = null;</script>`;
+
+  const ogDimensionsBlock = ogImageIs1200x630
+    ? `  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />\n`
+    : '';
 
   return `<!DOCTYPE html>
 <html lang="en-NG">
@@ -252,11 +353,10 @@ function renderHtmlShell({
   <meta property="og:title" content="${pageTitle}" />
   <meta property="og:description" content="${description}" />
   <meta property="og:image" content="${ogImage}" />
+  <meta property="og:image:url" content="${ogImage}" />
   <meta property="og:image:secure_url" content="${ogImage}" />
   <meta property="og:image:type" content="${ogImageType}" />
-  <meta property="og:image:width" content="1200" />
-  <meta property="og:image:height" content="630" />
-  <meta property="og:image:alt" content="${pageTitle}" />
+${ogDimensionsBlock}  <meta property="og:image:alt" content="${pageTitle}" />
   <meta property="og:locale" content="en_NG" />
   <meta property="og:locale:alternate" content="en_US" />
 
@@ -269,6 +369,7 @@ ${extraMeta}
   <meta name="twitter:title" content="${pageTitle}" />
   <meta name="twitter:description" content="${description}" />
   <meta name="twitter:image" content="${ogImage}" />
+  <meta name="twitter:image:src" content="${ogImage}" />
   <meta name="twitter:image:alt" content="${pageTitle}" />
   <meta name="twitter:url" content="${canonicalUrl}" />
   <meta name="twitter:domain" content="dxsportz.com" />
@@ -357,29 +458,34 @@ function generateHomeMetaHtml({ posts = [], standings = [], matches = [] } = {},
 /**
  * 1. News Article Meta HTML Generator
  */
-function generateMetaHtml(post, slug, req = null) {
+function generateMetaHtml(post, slug, req = null, options = {}) {
   const baseUrl = getBaseUrl(req);
   const isArticle = !!post;
   if (!isArticle && !slug) {
     return generateHomeMetaHtml({}, req);
   }
 
-  const canonicalUrl = isArticle
-    ? `${baseUrl}/news/${post.slug}`
-    : `${baseUrl}/`;
+  const encodedSlug = isArticle && post.slug ? encodeURIComponent(post.slug) : '';
+  const defaultArticlePath = encodedSlug ? `/news/${encodedSlug}` : '/';
+  const routePath = isArticle
+    ? (options.canonicalPath || defaultArticlePath)
+    : '/';
+  const canonicalUrl = `${baseUrl}${routePath.startsWith('/') ? routePath : `/${routePath}`}`;
 
   const pageTitle = isArticle
     ? `${escapeHtml(post.title)} | ${SITE_NAME}`
     : `${SITE_NAME} — Nigerian Sports Hub | NPFL Live Scores, Super Eagles &amp; Football News`;
 
   const rawDescription = isArticle
-    ? (post.summary || toPlainText(post.content, 160))
+    ? buildArticlePreviewText(post, 220)
     : 'DX Sports is Nigeria\'s premier sports and football portal — live NPFL scores, official Nigeria Premier Football League standings, Super Eagles updates, and breaking Nigerian sports news.';
   const description = escapeHtml(rawDescription.slice(0, 300));
 
-  const rawImage = isArticle ? toAbsoluteImageUrl(post.coverImage || post.image || '', baseUrl) : DEFAULT_OG_IMAGE;
-  const ogImage = rawImage;
-  const ogImageType = getMimeType(rawImage);
+  const resolvedImg = isArticle
+    ? resolvePostOgImage(post, baseUrl)
+    : { url: DEFAULT_OG_IMAGE, mimeType: DEFAULT_OG_IMAGE_TYPE, is1200x630: true };
+  const ogImage = resolvedImg.url;
+  const ogImageType = resolvedImg.mimeType;
 
   const authorName = isArticle && post.author
     ? (post.author.name || SITE_NAME)
@@ -402,13 +508,16 @@ ${tagMetas}` : '';
     ? [post.title, post.category, 'Nigerian sport', 'Nigerian football', 'NPFL', ...tags].filter(Boolean).join(', ')
     : DEFAULT_KEYWORDS;
 
+  const isNpflArticle = routePath.startsWith('/npfl');
   const jsonLd = isArticle
     ? [
         ...buildCoreOrgSchemas(baseUrl),
         buildBreadcrumbLd([
           { name: 'Home', url: '/' },
-          { name: 'News', url: '/news' },
-          { name: post.title, url: `/news/${post.slug}` }
+          ...(isNpflArticle
+            ? [{ name: 'NPFL', url: '/npfl' }, { name: 'NPFL News', url: '/npfl/news' }]
+            : [{ name: 'News', url: '/news' }]),
+          { name: post.title, url: routePath }
         ], baseUrl),
         {
           '@context': 'https://schema.org',
@@ -455,9 +564,10 @@ ${tagMetas}` : '';
     ogType: isArticle ? 'article' : 'website',
     ogImage,
     ogImageType,
+    ogImageIs1200x630: resolvedImg.is1200x630,
     author: authorName,
     jsonLd,
-    initialRoute: isArticle ? { type: 'NEWS', slug: post.slug } : null,
+    initialRoute: isArticle ? { type: isNpflArticle ? 'NPFL' : 'NEWS', slug: post.slug } : null,
     extraMeta,
     ssrBodyHtml
   });
